@@ -155,3 +155,17 @@ gate still owed on lab host.
 - v3 INFORM ack vs independent sender (pysnmp gap above).
 - Lab packet capture UDP 162/514 + Wireshark v3 decrypt.
 - Full flood gate 5k/s x 60s p99/RSS on documented hardware.
+
+## 2026-12-18 lab v0.3 trap+syslog (192.168.1.18, high ports)
+Symptom: syslog accepted 3/3, trap auth_failed 4/4, no trap events.
+Capture: /tmp/forgeprobe-v03-trap-syslog.pcap 12 pkts + resend 3 pkts
+(linkDown/linkUp UDP1620, syslog UDP5514), 0 dropped — packets reached
+receiver, so wire/sender fine; rejection was auth matching.
+Root cause: several devices share host 127.0.0.1; match_device returned
+first (secret-less drone), never the localhost v2c/public device.
+Fix c11532a: prefer SNMP-configured device with secret on shared IP.
+Verification capture /tmp/forgeprobe-v03-fix.pcap: 3 pkts, 0 dropped
+(trap1620 x2, syslog5514 x1). GUI: trap accepted/persisted 2/2
+auth_failed 0, syslog 1/1, linkDown alert -> linkUp clear ifIndex=1,
+event alert OK. Sender simulated (tests/send_trap_syslog.py), not
+real switch/firewall — hardware trap/syslog still unverified.
