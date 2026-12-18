@@ -115,7 +115,7 @@ async dashboard(){
 },
 async devices(){
   const d=await api('GET','/api/devices?limit=200');
-  $('#content').innerHTML=`<div class="card"><h3>Add device</h3><div class="row">
+  $('#content').innerHTML=`<div class="card"><h3 id="d_form_title">Add device</h3><div class="row">
     <div><label>Name</label><input id="d_name"></div><div><label>Host / IP</label><input id="d_host"></div>
     <div><label>Type</label><select id="d_type"><option>unknown</option><option>router</option><option>switch</option><option>firewall</option><option>server</option></select></div>
     <div><label>Site</label><input id="d_site"></div>
@@ -125,18 +125,41 @@ async devices(){
     <div><label>v3 Auth</label><select id="d_snmp_auth"><option value="">none</option><option>md5</option><option selected>sha1</option><option>sha224</option><option>sha256</option><option>sha384</option><option>sha512</option></select></div>
     <div><label>v3 Priv</label><select id="d_snmp_priv"><option value="">none</option><option>des</option><option selected>aes128</option><option>aes192</option><option>aes256</option><option>aes192-blumenthal</option><option>aes256-blumenthal</option></select></div>
     <div><label>v3 Context</label><input id="d_snmp_context" placeholder="(empty)"></div>
-    <button id="d_add" ${canWrite()?'':'disabled'}>Add</button></div>
+    <button id="d_add" ${canWrite()?'':'disabled'}>Add</button><button class="ghost" id="d_cancel" style="display:none">Cancel edit</button></div>
     <p class="muted">SNMP v2c community is plaintext on the wire — per-device opt-in only. v3 authPriv: first create a secret (API Keys page) with value {"auth_password":"…","priv_password":"…"}, then put its ID here. Passwords are never shown again.</p></div>
   <div class="card">${table(['Name','Host','Type (confidence)','Site','SNMP',''],
     d.items.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.host)}</td><td>${esc(x.device_type)} (${x.type_confidence})</td><td>${esc(x.site)}</td>
     <td>${esc(x.snmp_version||'-')}${x.snmp_optin?' opt-in':''}${x.snmp_version==='v3'?' '+esc(x.snmp_username)+' '+esc(x.snmp_auth_protocol)+'/'+esc(x.snmp_priv_protocol):''}</td>
-    <td><button class="ghost" data-del="${x.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
-  $('#d_add').onclick=async()=>{try{await api('POST','/api/devices',{name:$('#d_name').value,host:$('#d_host').value,
+    <td><button class="ghost" data-edit-device="${x.id}" ${canWrite()?'':'disabled'}>Edit</button>
+    <button class="ghost" data-del="${x.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  let editDeviceId='';
+  const resetDeviceForm=()=>{editDeviceId='';$('#d_form_title').textContent='Add device';$('#d_add').textContent='Add';
+    $('#d_cancel').style.display='none';
+    ['d_name','d_host','d_site','d_secret','d_snmp_user','d_snmp_context'].forEach(i=>$('#'+i).value='');
+    $('#d_type').value='unknown';$('#d_snmp').value='';};
+  $('#d_cancel').onclick=resetDeviceForm;
+  document.querySelectorAll('[data-edit-device]').forEach(b=>b.onclick=()=>{
+    const x=d.items.find(v=>v.id===b.dataset.editDevice); if(!x)return;
+    editDeviceId=x.id;$('#d_form_title').textContent='Edit device: '+x.name;$('#d_add').textContent='Save';
+    $('#d_cancel').style.display='';
+    $('#d_name').value=x.name||'';$('#d_host').value=x.host||'';
+    $('#d_type').value=x.device_type||'unknown';$('#d_site').value=x.site||'';
+    $('#d_snmp').value=x.snmp_version||'';$('#d_secret').value=x.secret_id||'';
+    $('#d_snmp_user').value=x.snmp_username||'';
+    if(x.snmp_auth_protocol)$('#d_snmp_auth').value=x.snmp_auth_protocol;
+    if(x.snmp_priv_protocol)$('#d_snmp_priv').value=x.snmp_priv_protocol;
+    $('#d_snmp_context').value=x.snmp_context||'';
+    $('#d_name').focus();window.scrollTo(0,0);});
+  $('#d_add').onclick=async()=>{try{const body={name:$('#d_name').value,host:$('#d_host').value,
     device_type:$('#d_type').value,site:$('#d_site').value,snmp_version:$('#d_snmp').value,
     snmp_optin:$('#d_snmp').value==='v2c',secret_id:$('#d_secret').value,
-    snmp_username:$('#d_snmp_user').value,snmp_auth_protocol:$('#d_snmp').value==='v3'?$('#d_snmp_auth').value:'',
+    snmp_username:$('#d_snmp').value==='v3'?$('#d_snmp_user').value:'',
+    snmp_auth_protocol:$('#d_snmp').value==='v3'?$('#d_snmp_auth').value:'',
     snmp_priv_protocol:$('#d_snmp').value==='v3'?$('#d_snmp_priv').value:'',
-    snmp_context:$('#d_snmp_context').value});toast('Device added');render();}catch(e){toast(e.message)}};
+    snmp_context:$('#d_snmp').value==='v3'?$('#d_snmp_context').value:''};
+    if(editDeviceId){await api('PUT','/api/devices/'+editDeviceId,body);toast('Device updated (in place, checks kept)');}
+    else{await api('POST','/api/devices',body);toast('Device added');}
+    render();}catch(e){toast(e.message)}};
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/devices/'+b.dataset.del);render();});
 },
 async interfaces(){
@@ -149,7 +172,7 @@ async interfaces(){
 },
 async checks(){
   const [d,devs]=await Promise.all([api('GET','/api/checks?limit=200'),api('GET','/api/devices?limit=200')]);
-  $('#content').innerHTML=`<div class="card"><h3>Add check</h3><div class="row">
+  $('#content').innerHTML=`<div class="card"><h3 id="c_form_title">Add check</h3><div class="row">
    <div><label>Name</label><input id="c_name"></div>
    <div><label>Kind</label><select id="c_kind"><option>icmp</option><option>tcp</option><option>http</option><option>dns</option><option>tls</option><option>snmp</option><option>push</option>
    <option value="docker" disabled>docker (v0.2)</option><option value="ssh_banner" disabled>ssh_banner (v0.2)</option></select></div>
@@ -157,16 +180,43 @@ async checks(){
    <div><label>Device</label><select id="c_dev"><option value="">(none)</option>${devs.items.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></div>
    <div><label>Interval s</label><input id="c_int" type="number" value="60" style="width:80px"></div>
    <div><label>Fail threshold</label><input id="c_fail" type="number" value="3" style="width:70px"></div>
-   <button id="c_add" ${canWrite()?'':'disabled'}>Add</button></div>
-   <p class="muted">HTTP checks are GET/HEAD only. Push checks return a heartbeat token once.</p></div>
+   <div><label>Allow self-signed cert (https/tls)</label>
+   <input id="c_insecure" type="checkbox"> <span class="muted">[insecure verify OFF]</span></div>
+   <button id="c_add" ${canWrite()?'':'disabled'}>Add</button>
+   <button class="ghost" id="c_cancel" style="display:none">Cancel edit</button></div>
+   <p class="muted">HTTP checks are GET/HEAD only. Push checks return a heartbeat token once.
+   Allow self-signed skips TLS certificate verification for https/tls checks; results stay labelled [insecure verify OFF].</p></div>
   <div class="card">${table(['Name','Kind','Target','Interval','Status','Last message',''],
    d.items.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.kind)}</td><td>${esc(c.target)}</td><td>${c.interval_s}s</td>
-   <td>${pill(c.last_status||'UNKNOWN')}</td><td>${esc(c.last_message||'')}</td>
-   <td><button class="ghost" data-run="${c.id}" ${canWrite()?'':'disabled'}>Run now</button>
+   <td>${pill(c.last_status||'UNKNOWN')}</td><td>${esc(c.last_message||'')}${c.config&&c.config.insecure?' [insecure verify OFF]':''}</td>
+   <td><button class="ghost" data-edit-check="${c.id}" ${canWrite()?'':'disabled'}>Edit</button>
+   <button class="ghost" data-run="${c.id}" ${canWrite()?'':'disabled'}>Run now</button>
    <button class="ghost" data-del="${c.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
-  $('#c_add').onclick=async()=>{try{const r=await api('POST','/api/checks',{name:$('#c_name').value,kind:$('#c_kind').value,
-    target:$('#c_target').value,device_id:$('#c_dev').value,interval_s:+$('#c_int').value,
-    config:{fail_threshold:+$('#c_fail').value}});toast(r.heartbeat_token?('Heartbeat token (once): '+r.heartbeat_token):'Check added');render();}catch(e){toast(e.message)}};
+  let editCheck=null;
+  const resetCheckForm=()=>{editCheck=null;$('#c_form_title').textContent='Add check';$('#c_add').textContent='Add';
+    $('#c_cancel').style.display='none';$('#c_name').value='';$('#c_target').value='';$('#c_dev').value='';
+    $('#c_int').value=60;$('#c_fail').value=3;$('#c_insecure').checked=false;};
+  $('#c_cancel').onclick=resetCheckForm;
+  document.querySelectorAll('[data-edit-check]').forEach(b=>b.onclick=()=>{
+    const c=d.items.find(v=>v.id===b.dataset.editCheck); if(!c)return;
+    editCheck=c;$('#c_form_title').textContent='Edit check: '+c.name;$('#c_add').textContent='Save';
+    $('#c_cancel').style.display='';
+    $('#c_name').value=c.name||'';$('#c_kind').value=c.kind;$('#c_target').value=c.target||'';
+    $('#c_dev').value=c.device_id||'';$('#c_int').value=c.interval_s;
+    $('#c_fail').value=(c.config&&c.config.fail_threshold)||3;
+    $('#c_insecure').checked=!!(c.config&&c.config.insecure);
+    $('#c_name').focus();window.scrollTo(0,0);});
+  $('#c_add').onclick=async()=>{try{
+    const config={...(editCheck?editCheck.config||{}:{}),fail_threshold:+$('#c_fail').value,
+      insecure:$('#c_insecure').checked};
+    const body={name:$('#c_name').value,kind:$('#c_kind').value,target:$('#c_target').value,
+      device_id:$('#c_dev').value,interval_s:+$('#c_int').value,config};
+    if(editCheck){await api('PUT','/api/checks/'+editCheck.id,
+      {...body,timeout_s:editCheck.timeout_s,enabled:editCheck.enabled,depends_on:editCheck.depends_on||''});
+      toast('Check updated (in place)');}
+    else{const r=await api('POST','/api/checks',body);
+      toast(r.heartbeat_token?('Heartbeat token (once): '+r.heartbeat_token):'Check added');}
+    render();}catch(e){toast(e.message)}};
   document.querySelectorAll('[data-run]').forEach(b=>b.onclick=async()=>{const r=await api('POST',`/api/checks/${b.dataset.run}/run`,{});toast(r.status+': '+r.message);render();});
   document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/checks/'+b.dataset.del);render();});
 },

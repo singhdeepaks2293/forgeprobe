@@ -1902,8 +1902,11 @@ fn handle_trap_packet(app: &Shared, cfg: &ReceiverConfig, counters: &Arc<Counter
         None => { c.inc(&c.rejected); c.inc(&c.parse_failed); return; }
     };
     let devices = auth_cache_refresh(app, cache);
-    let device = match_device(&devices, source.ip());
     if version == 3 {
+        // Shared-IP: bind to the v3-configured device, not a v2c twin.
+        let device = devices.iter()
+            .filter(|d| d.host_ip == Some(source.ip()) && d.snmp_version == "v3")
+            .next().cloned().or_else(|| match_device(&devices, source.ip()));
         handle_trap_v3(cfg, counters, tx, inform_cache, engine_cache, sock, buf, source, device,
             recv_engine_id, recv_boots, recv_time);
         return;
@@ -1912,6 +1915,12 @@ fn handle_trap_packet(app: &Shared, cfg: &ReceiverConfig, counters: &Arc<Counter
         Ok(p) => p,
         Err(_) => { c.inc(&c.rejected); c.inc(&c.parse_failed); return; }
     };
+    // Shared-IP: several devices may share one host (lab drones + localhost);
+    // pick the one whose community matches, else fall back for auth-fail count.
+    let device = devices.iter()
+        .filter(|d| d.host_ip == Some(source.ip()))
+        .find(|d| !d.secret.is_empty() && community_from_secret(&d.secret) == pkt.community)
+        .cloned().or_else(|| match_device(&devices, source.ip()));
     // Auth: matched device must have community secret matching exactly.
     // Unknown source only when explicitly allowed; never alert-clear.
     match &device {

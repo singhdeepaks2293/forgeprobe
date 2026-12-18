@@ -44,6 +44,13 @@ C_TCP=$(mkcheck "{\"name\":\"tcp-http\",\"kind\":\"tcp\",\"target\":\"127.0.0.1:
 contains "$(runcheck $C_TCP)" '"status":"OK"' "tcp check OK"
 C_HTTP=$(mkcheck "{\"name\":\"http\",\"kind\":\"http\",\"target\":\"http://127.0.0.1:18099/\",\"device_id\":\"$DEVID\",\"interval_s\":60,\"timeout_s\":5,\"config\":{\"fail_threshold\":1,\"recover_threshold\":1}}")
 contains "$(runcheck $C_HTTP)" '"status":"OK"' "http check OK"
+# GUI fix pack: check edit in place + allow self-signed (config.insecure)
+contains "$(curl -s "$BASE/")" "data-edit-check" "GUI check Edit button"
+contains "$(curl -s "$BASE/")" "Allow self-signed" "GUI allow self-signed checkbox"
+contains "$(curl -s "$BASE/")" "data-edit-device" "GUI device Edit button"
+curl -sf "${AUTH[@]}" -X PUT "$BASE/api/checks/$C_HTTP" -d "{\"name\":\"http\",\"kind\":\"http\",\"target\":\"http://127.0.0.1:18099/\",\"device_id\":\"$DEVID\",\"interval_s\":60,\"timeout_s\":5,\"config\":{\"fail_threshold\":1,\"recover_threshold\":1,\"insecure\":true}}" >/dev/null
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/checks?limit=50")" '"insecure":true' "check edit insecure persisted"
+contains "$(runcheck $C_HTTP)" "[insecure verify OFF]" "insecure label preserved in result"
 C_BAD=$(mkcheck "{\"name\":\"tcp-closed\",\"kind\":\"tcp\",\"target\":\"127.0.0.1:9\",\"device_id\":\"$DEVID\",\"interval_s\":60,\"timeout_s\":2,\"config\":{\"fail_threshold\":1,\"recover_threshold\":1}}")
 contains "$(runcheck $C_BAD)" '"status":"PROBLEM"' "closed tcp PROBLEM"
 C_DNS=$(mkcheck "{\"name\":\"dns\",\"kind\":\"dns\",\"target\":\"localhost\",\"device_id\":\"$DEVID\",\"interval_s\":60,\"timeout_s\":5,\"config\":{\"fail_threshold\":1,\"recover_threshold\":1}}")
@@ -67,7 +74,9 @@ contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/settings")" '"discovery_allowl
 contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/discovery/jobs")" '"items"' "discovery jobs after settings"
 contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/entities/templates")" '"items"' "templates after settings"
 contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/dashboard")" '"devices"' "dashboard after settings"
-contains "$(curl -sf -m 5 "${AUTH[@]}" -X POST "$BASE/api/devices" -d '{"name":"fw1","host":"127.0.0.1","device_type":"firewall"}')" 'dev_' "firewall device type"
+FWDEV=$(curl -sf -m 5 "${AUTH[@]}" -X POST "$BASE/api/devices" -d '{"name":"fw1","host":"127.0.0.1","device_type":"unknown"}')
+FWID=$(echo "$FWDEV" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+contains "$FWDEV" 'dev_' "device created unknown type (edit target)"
 # API key + RBAC
 KEY=$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/api-keys" -d '{"name":"e2e","role":"viewer","scopes":["read"]}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["api_key"])')
 ok "$(curl -s -H "X-API-Key: $KEY" -o /dev/null -w '%{http_code}' "$BASE/api/devices")" 200 "api key read"
@@ -82,6 +91,13 @@ ok "$(curl -s -b "$DATA/cookies2" -o /dev/null -w '%{http_code}' "$BASE/api/user
 SEC=$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/secrets" -d '{"name":"snmp1","kind":"snmp","value":{"community":"topsecretvalue"}}')
 SECLIST=$(curl -sf "${AUTH[@]}" "$BASE/api/secrets")
 case "$SECLIST" in *topsecretvalue*) FAIL=$((FAIL+1)); echo "FAIL - secret leaked";; *) PASS=$((PASS+1)); echo "ok - secret not returned";; esac
+# GUI fix pack: device edit in place type unknown->firewall + SNMP opt-in
+SECID_EARLY=$(echo "$SEC" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -sf "${AUTH[@]}" -X PUT "$BASE/api/devices/$FWID" -d "{\"name\":\"fw1\",\"host\":\"127.0.0.1\",\"device_type\":\"firewall\",\"snmp_version\":\"v2c\",\"snmp_optin\":true,\"secret_id\":\"$SECID_EARLY\"}" >/dev/null
+FWGET=$(curl -sf "${AUTH[@]}" "$BASE/api/devices/$FWID")
+contains "$FWGET" '"device_type":"firewall"' "device edit type firewall in place"
+contains "$FWGET" '"snmp_version":"v2c"' "device edit snmp v2c"
+contains "$FWGET" '"snmp_optin":true' "device edit snmp opt-in"
 # openapi + metrics + dashboard + export
 contains "$(curl -sf "${AUTH[@]}" "$BASE/api/openapi.json")" '"openapi":"3.0.3"' "openapi"
 contains "$(curl -sf "${AUTH[@]}" "$BASE/metrics")" "forgeprobe_devices" "prom metrics"
