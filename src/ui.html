@@ -117,7 +117,7 @@ async devices(){
   const d=await api('GET','/api/devices?limit=200');
   $('#content').innerHTML=`<div class="card"><h3>Add device</h3><div class="row">
     <div><label>Name</label><input id="d_name"></div><div><label>Host / IP</label><input id="d_host"></div>
-    <div><label>Type</label><select id="d_type"><option>unknown</option><option>router</option><option>switch</option><option>server</option></select></div>
+    <div><label>Type</label><select id="d_type"><option>unknown</option><option>router</option><option>switch</option><option>firewall</option><option>server</option></select></div>
     <div><label>Site</label><input id="d_site"></div>
     <div><label>SNMP</label><select id="d_snmp"><option value="">none</option><option value="v2c">v2c (opt-in)</option><option value="v3">v3 authPriv</option></select></div>
     <div><label>Secret ID</label><input id="d_secret" placeholder="secret_…"></div>

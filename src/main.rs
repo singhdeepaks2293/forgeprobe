@@ -1283,7 +1283,9 @@ fn snmp_check(app: &Shared, chk: &CheckRow, timeout: Duration) -> CheckOutcome {
 
 fn guess_device_type(descr: &str) -> (&'static str, f64) {
     let d = descr.to_ascii_lowercase();
-    if d.contains("router") || d.contains("ios xe") || d.contains("junos") && d.contains("mx") {
+    if d.contains("firewall") || d.contains("fortigate") || d.contains("palo alto") || d.contains("pan-os") {
+        ("firewall", 0.7)
+    } else if d.contains("router") || d.contains("ios xe") || d.contains("junos") && d.contains("mx") {
         ("router", 0.7)
     } else if d.contains("switch") || d.contains("catalyst") || d.contains("nexus") || d.contains("arista") {
         ("switch", 0.7)
@@ -2722,7 +2724,9 @@ async fn h_discovery_import(State(app): State<Shared>, headers: HeaderMap, Path(
 // settings / status public / import-export / openapi / prom metrics
 async fn h_settings_get(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(e) = require(&app, &headers, "read") { return e; }
-    let conn = app.db.lock().unwrap();
+    // Do NOT hold app.db here: discovery_allowlist() locks it again and
+    // std::sync::Mutex is not re-entrant — that self-deadlocked the whole
+    // server when the GUI opened Configure > Discovery (fetches /api/settings).
     ok_json(json!({
         "discovery_allowlist": discovery_allowlist(&app),
         "retention": {"raw_days":7,"rollup_1m_days":30,"rollup_5m_days":90,"rollup_1h_days":365,"rollup_1d_days":730},

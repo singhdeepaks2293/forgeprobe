@@ -61,6 +61,13 @@ ok "$(curl -s "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/che
 ok "$(curl -s "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/discovery/dry-run" -d '{"cidr":"127.0.0.0/30"}')" 403 "discovery dry-run denied no allowlist"
 curl -sf "${AUTH[@]}" -X PUT "$BASE/api/settings" -d '{"discovery_allowlist":["127.0.0.0/30"]}' >/dev/null
 contains "$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/discovery/dry-run" -d '{"cidr":"127.0.0.0/30"}')" '"target_count":2' "discovery dry-run allowed"
+# regression: Configure > Discovery/Templates must not wedge server
+# (h_settings_get self-deadlocked DB mutex via discovery_allowlist)
+contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/settings")" '"discovery_allowlist":["127.0.0.0/30"]' "settings GET responds (no deadlock)"
+contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/discovery/jobs")" '"items"' "discovery jobs after settings"
+contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/entities/templates")" '"items"' "templates after settings"
+contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/dashboard")" '"devices"' "dashboard after settings"
+contains "$(curl -sf -m 5 "${AUTH[@]}" -X POST "$BASE/api/devices" -d '{"name":"fw1","host":"127.0.0.1","device_type":"firewall"}')" 'dev_' "firewall device type"
 # API key + RBAC
 KEY=$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/api-keys" -d '{"name":"e2e","role":"viewer","scopes":["read"]}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["api_key"])')
 ok "$(curl -s -H "X-API-Key: $KEY" -o /dev/null -w '%{http_code}' "$BASE/api/devices")" 200 "api key read"
@@ -78,7 +85,7 @@ case "$SECLIST" in *topsecretvalue*) FAIL=$((FAIL+1)); echo "FAIL - secret leake
 # openapi + metrics + dashboard + export
 contains "$(curl -sf "${AUTH[@]}" "$BASE/api/openapi.json")" '"openapi":"3.0.3"' "openapi"
 contains "$(curl -sf "${AUTH[@]}" "$BASE/metrics")" "forgeprobe_devices" "prom metrics"
-contains "$(curl -sf "${AUTH[@]}" "$BASE/api/dashboard")" '"devices":1' "dashboard"
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/dashboard")" '"devices":2' "dashboard"
 contains "$(curl -sf "${AUTH[@]}" "$BASE/api/metrics/query?metric=value")" '"points"' "metrics query"
 # SNMPv3 device via API: secret by ID, passwords never returned
 V3SEC=$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/secrets" -d '{"name":"v3switch","kind":"snmpv3","value":{"auth_password":"v3authpass123","priv_password":"v3privpass123"}}')
