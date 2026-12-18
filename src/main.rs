@@ -1832,7 +1832,11 @@ fn auth_cache_refresh(app: &Shared, cache: &Arc<Mutex<(i64, Vec<DeviceAuth>)>>) 
     devices
 }
 fn match_device(devices: &[DeviceAuth], ip: IpAddr) -> Option<DeviceAuth> {
-    devices.iter().find(|d| d.host_ip == Some(ip)).cloned()
+    // Several lab devices can share one host IP; prefer the SNMP-configured
+    // one with a secret so trap auth does not bind to a secret-less twin.
+    devices.iter().filter(|d| d.host_ip == Some(ip))
+        .max_by_key(|d| (!d.secret.is_empty(), !d.snmp_version.is_empty()))
+        .cloned()
 }
 fn queue_event(tx: &SyncSender<ParsedEvent>, counters: &receiver::StageCounters, ev: ParsedEvent) -> bool {
     counters.inc(&counters.accepted);
