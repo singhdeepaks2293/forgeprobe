@@ -1,4 +1,4 @@
-# Frozen numeric defaults & maximums (v0.2)
+# Frozen numeric defaults & maximums (v0.3)
 | Item | Default | Min | Max |
 |---|---|---|---|
 | Bind | 127.0.0.1:8420 | - | explicit --bind only |
@@ -30,3 +30,9 @@
 | SNMPv3 auth/priv password | - | 8 chars (USM) | - |
 | SNMPv3 msgMaxSize advertised | 65507 | - | - |
 | SNMPv3 resync retries | 1 (notInTimeWindow/unknownEngineID) | 0 | 1 |
+| Receiver trap/syslog | OFF, ports 162/514 | high ports 1620/5514 unprivileged | allowlist empty = accept nothing |
+| Receiver rate / queue | 1000/s/source, queue 4096 | 1 / 16 | 100000 / 65536, drop+counter when full |
+| Receiver packet / varbinds / string / OID arcs | 64KiB / 64 / 8KiB / 128 | - | hard caps, parse_failed counter |
+| Receiver retention matched / unknown / rows | 30d / 7d / 500k | 1d / 1d / 1000 | truncated_history flag when capped |
+| Event rules | generic pack 4 seeded | - | 200 rules, regex 512 chars compile-on-save |
+| INFORM dedup | 120s TTL, ack=queued | - | duplicate acked again, no second event |

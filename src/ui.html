@@ -58,7 +58,7 @@ let me=null, csrf='', section='dashboard', live=true, alertCount=0;
 const $=s=>document.querySelector(s);
 const NAV=[['Monitoring',[['dashboard','Dashboard'],['devices','Devices'],['interfaces','Interfaces'],['checks','Checks'],['topology','Topology']]],
 ['Response',[['alerts','Alerts'],['events','Events / Logs'],['status_pages','Status Pages']]],
-['Configure',[['discovery','Discovery'],['templates','Templates'],['notifications','Notifications'],['maintenance','Maintenance']]],
+['Configure',[['discovery','Discovery'],['templates','Templates'],['notifications','Notifications'],['maintenance','Maintenance'],['receivers','Receivers (trap/syslog)']]],
 ['Administration',[['users','Users / Roles'],['apikeys','API Keys'],['apidocs','API Docs'],['settings','Settings']]]];
 function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',4200)}
 async function api(method,path,body){
@@ -207,10 +207,74 @@ async alerts(){
   document.querySelectorAll('[data-sil]').forEach(b=>b.onclick=async()=>{await api('POST',`/api/alerts/${b.dataset.sil}/silence`,{minutes:60});toast('Silenced');render();});
 },
 async events(){
-  const d=await api('GET','/api/events?limit=200');
-  $('#content').innerHTML=`<div class="card">${table(['Seq','Time','Kind','Source','Message','Correlation'],
+  const kind=new URLSearchParams(location.search).get('kind')||window._evKind||'';
+  const d=await api('GET','/api/events?limit=200'+(kind?'&kind='+encodeURIComponent(kind):''));
+  $('#content').innerHTML=`<div class="card"><div class="row">
+   <label>Kind filter</label><select id="ev_kind">
+    <option value="">all</option>${['trap','syslog','alert_transition','event_alert_transition','login','started'].map(k=>`<option ${k===kind?'selected':''}>${k}</option>`).join('')}
+   </select><span class="muted">Trap/syslog events appear here when receivers are enabled. No trap = receiver off or no sender.</span></div>
+  ${table(['Seq','Time','Kind','Source','Message','Correlation'],
    d.items.map(e=>`<tr><td>${e.seq}</td><td>${new Date(e.ts*1000).toLocaleString()}</td><td>${esc(e.kind)}</td>
    <td>${esc(e.source)}</td><td>${esc(e.message)}</td><td><code>${esc(e.correlation_id)}</code></td></tr>`))}</div>`;
+  $('#ev_kind').onchange=()=>{window._evKind=$('#ev_kind').value;render();};
+},
+
+async receivers(){
+  const [r,rules,ealerts]=await Promise.all([api('GET','/api/receivers'),api('GET','/api/event-rules?limit=200'),api('GET','/api/event-alerts?limit=100')]);
+  const c=r.config;
+  $('#content').innerHTML=`
+  <div class="card"><h3>Receivers — SNMP trap + syslog (experimental/lab only)</h3>
+   <p class="muted">State: <b>${esc(r.state)}</b>${r.degraded?' — '+esc(r.degraded):''}. Default OFF, empty allowlist accepts nothing.
+   INFORM ack = queued, not durably persisted. Privileged 162/514 need cap_net_bind_service or high ports 1620/5514. Not hardware-verified.</p>
+   <div class="row">
+    <div><label>Trap enabled</label><select id="rc_trap_en"><option value="false">off</option><option value="true" ${c.trap_enabled?'selected':''}>on</option></select></div>
+    <div><label>Trap bind</label><input id="rc_trap_bind" value="${esc(c.trap_bind)}"></div>
+    <div><label>Trap UDP port</label><input id="rc_trap_port" type="number" value="${c.trap_port}" style="width:90px"></div>
+    <div><label>Syslog enabled</label><select id="rc_sys_en"><option value="false">off</option><option value="true" ${c.syslog_enabled?'selected':''}>on</option></select></div>
+    <div><label>Syslog bind</label><input id="rc_sys_bind" value="${esc(c.syslog_bind)}"></div>
+    <div><label>Syslog UDP</label><input id="rc_sys_udp" type="number" value="${c.syslog_udp_port}" style="width:90px"></div>
+    <div><label>Syslog TCP</label><input id="rc_sys_tcp" type="number" value="${c.syslog_tcp_port}" style="width:90px"></div>
+    <div><label>Allowlist CIDRs (comma)</label><input id="rc_allow" value="${esc((c.allowlist||[]).join(','))}" placeholder="127.0.0.0/8"></div>
+    <div><label>Allow unknown</label><select id="rc_unknown"><option value="false">no</option><option value="true" ${c.allow_unknown_sources?'selected':''}>yes</option></select></div>
+    <div><label>Rate/s/source</label><input id="rc_rate" type="number" value="${c.rate_per_sec}" style="width:90px"></div>
+    <button id="rc_save" ${canAdmin()?'':'disabled'}>Save &amp; apply</button></div>
+   <pre>${esc(JSON.stringify(r.counters,null,1))}</pre></div>
+  <div class="card"><h3>Event rules (ordered first-match)</h3>
+   <div class="row"><div><label>Name</label><input id="ru_name"></div>
+   <div><label>Kind</label><select id="ru_kind"><option>trap</option><option>syslog</option><option>any</option></select></div>
+   <div><label>Action</label><select id="ru_action"><option>alert</option><option>clear</option><option>discard</option><option>event</option></select></div>
+   <div><label>Priority</label><input id="ru_pri" type="number" value="100" style="width:80px"></div>
+   <div><label>OID prefix</label><input id="ru_oid" placeholder="1.3.6.1.6.3.1.1.5.3"></div>
+   <div><label>Severity max</label><input id="ru_sev" type="number" placeholder="3" style="width:70px"></div>
+   <div><label>Regex</label><input id="ru_pat" placeholder="link.*down"></div>
+   <div><label>Pair group</label><input id="ru_pair"></div>
+   <button id="ru_add" ${canAdmin()?'':'disabled'}>Add rule</button></div>
+   ${table(['Pri','Name','Kind','Action','OID prefix','Sev≤','Regex','Pair','Hits',''],
+    rules.items.map(x=>`<tr><td>${x.priority}</td><td>${esc(x.name)}</td><td>${esc(x.kind)}</td><td>${esc(x.action)}</td>
+     <td><code>${esc(x.oid_prefix)}</code></td><td>${x.severity_max??''}</td><td><code>${esc(x.pattern)}</code></td>
+     <td>${esc(x.pair_group)}</td><td>${x.hit_count}</td>
+     <td><button class="ghost" data-ruledel="${x.id}" ${canAdmin()?'':'disabled'}>Delete</button></td></tr>`))}</div>
+  <div class="card"><h3>Event alerts</h3>
+   ${table(['Rule','Device','Instance','State','Events','Message',''],
+    ealerts.items.map(a=>`<tr><td>${esc(a.rule_name||a.pair_key)}</td><td>${esc(a.device_key)}</td><td>${esc(a.instance_key)}</td>
+     <td>${pill(a.state)}${a.overlays.acked?' ACKED':''}</td><td>${a.event_count}</td><td>${esc(a.message)}</td>
+     <td><button class="ghost" data-eack="${a.id}" ${canAck()?'':'disabled'}>Ack 1h</button></td></tr>`))}</div>`;
+  $('#rc_save').onclick=async()=>{try{const body={trap_enabled:$('#rc_trap_en').value==='true',
+    trap_bind:$('#rc_trap_bind').value,trap_port:+$('#rc_trap_port').value,
+    syslog_enabled:$('#rc_sys_en').value==='true',syslog_bind:$('#rc_sys_bind').value,
+    syslog_udp_port:+$('#rc_sys_udp').value,syslog_tcp_port:+$('#rc_sys_tcp').value,
+    allowlist:$('#rc_allow').value.split(',').map(x=>x.trim()).filter(Boolean),
+    allow_unknown_sources:$('#rc_unknown').value==='true',rate_per_sec:+$('#rc_rate').value,
+    queue_capacity:c.queue_capacity,retention_days:c.retention_days,
+    unknown_retention_days:c.unknown_retention_days,max_events:c.max_events};
+    const r2=await api('PUT','/api/receivers',body);toast('Receivers '+r2.state+(r2.degraded?': '+r2.degraded:''));render();
+   }catch(e){toast(e.message)}};
+  $('#ru_add').onclick=async()=>{try{await api('POST','/api/event-rules',{name:$('#ru_name').value,
+    kind:$('#ru_kind').value,action:$('#ru_action').value,priority:+$('#ru_pri').value,
+    oid_prefix:$('#ru_oid').value,severity_max:$('#ru_sev').value===''?null:+$('#ru_sev').value,
+    pattern:$('#ru_pat').value,pair_group:$('#ru_pair').value});toast('Rule added');render();}catch(e){toast(e.message)}};
+  document.querySelectorAll('[data-ruledel]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/event-rules/'+b.dataset.ruledel);render();});
+  document.querySelectorAll('[data-eack]').forEach(b=>b.onclick=async()=>{await api('POST',`/api/event-alerts/${b.dataset.eack}/ack`,{minutes:60});toast('Acknowledged (state unchanged)');render();});
 },
 async discovery(){
   const [jobs,settings]=await Promise.all([api('GET','/api/discovery/jobs'),api('GET','/api/settings')]);
@@ -380,7 +444,7 @@ async settings(){
 };
 async function render(){
   const titles={dashboard:'Dashboard',devices:'Devices',interfaces:'Interfaces',checks:'Checks',topology:'Topology',
-   alerts:'Alerts',events:'Events / Logs',discovery:'Discovery',templates:'Templates',notifications:'Notifications',
+   alerts:'Alerts',events:'Events / Logs',discovery:'Discovery',templates:'Templates',receivers:'Receivers (trap/syslog)',notifications:'Notifications',
    maintenance:'Maintenance',status_pages:'Status Pages',users:'Users / Roles',apikeys:'API Keys',apidocs:'API Docs',settings:'Settings'};
   $('#title').textContent=titles[section]||section;
   try{await VIEWS[section]()}catch(e){$('#content').innerHTML='<div class="card">Error: '+esc(e.message)+'</div>'}

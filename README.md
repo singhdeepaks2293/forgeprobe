@@ -1,4 +1,4 @@
-# ForgeProbe v0.2
+# ForgeProbe v0.3
 
 Lightweight network monitoring in Rust. One binary, SQLite, API-first.
 Formerly developed as NetForge Monitor; renamed to ForgeProbe before
@@ -52,11 +52,12 @@ in the data dir — back it up separately, lost key = secrets gone).
 Non-loopback bind: put a TLS reverse proxy in front (built-in TLS is
 deferred). Default bind is 127.0.0.1.
 
-## What works in v0.2
+## What works in v0.3
 - 15 GUI sections: Dashboard, Devices, Interfaces, Checks, Topology
   (manual edges), Alerts, Events/Logs, Discovery, Templates,
   Notifications, Maintenance, Status Pages, Users/Roles, API Keys,
-  API Docs (+Settings). Collapsible nav, light/dark, role gating.
+  API Docs (+Settings, +Receivers trap/syslog under Configure).
+  Collapsible nav, light/dark, role gating.
 - Full REST API for every GUI action, OpenAPI at `/api/openapi.json`,
   SSE `/api/events/stream`, Prometheus `/metrics` (authenticated).
 - Checks: ICMP (unprivileged ping socket — needs
@@ -89,6 +90,29 @@ deferred). Default bind is 127.0.0.1.
 - Discovery default-deny: Admin CIDR allowlist + dry-run + confirm,
   caps, TCP connect-only, SNMP GET sysDescr/sysUpTime only, audit,
   cancel, import.
+- **Trap + syslog receiver (v0.3, experimental / lab only, default
+  OFF):** SNMP trap UDP v1 (RFC 3584 generic mapping) / v2c / v3
+  authPriv (trap: sender authoritative engine; INFORM: receiver
+  authoritative, discovery Report, dedup, response only after
+  auth+allowlist+queue accept, ack=queued not persisted), syslog
+  UDP+TCP RFC 3164/5424/6587. Allowlist default-deny (empty accepts
+  nothing), per-source token bucket, bounded queue, batched WAL
+  writes, stage counters received/accepted/queued/persisted/dropped/
+  rejected. Event != alert: alert key (rule, device, instance),
+  lifecycle persisted, ack != recovery. Ordered first-match rules
+  (alert/clear/discard/event, hit counters), generic pack
+  linkDown/linkUp/coldStart/authenticationFailure seeded. GUI
+  Receivers settings + Rules + Events kind filter; API
+  `/api/receivers`, `/api/event-rules` (+trap/syslog aliases),
+  `/api/event-alerts`, RBAC + OpenAPI. BER hardening caps + fuzz
+  corpus no-panic tests, linear regex compile-on-save, retention/
+  indexes/truncated flag, bind failure = degraded (never crash),
+  disable closes sockets, notification dedup before enqueue.
+  Ports default 162/514 (privileged: use `cap_net_bind_service` or
+  high ports 1620/5514 + redirect; never run whole app as root).
+  v2c community / syslog are plaintext on wire. **Not
+  hardware-verified**; flood gate measured scaled in E2E (see
+  CAPTURE-LOG.md), full 5k msg/s x 60s soak not yet run.
 - Alert state machine OK/PROBLEM/UNKNOWN + ack/silence/maintenance
   overlays, no-data != OK, hysteresis, dependency DAG, notification
   dedup/retry/backoff/rate-cap/dead-letter (webhook, Slack, Teams,
@@ -102,7 +126,7 @@ deferred). Default bind is 127.0.0.1.
 
 ## Honest limits / deferred (labelled in GUI, not faked)
 Docker + SSH-banner checks, YAML bulk import, WebSocket (SSE only),
-multi-stage escalation, advanced SLA, LLDP/CDP, traps/syslog,
+multi-stage escalation, advanced SLA, LLDP/CDP,
 NetFlow, agent, Prometheus scrape/remote_write, full PromQL, ML/AI,
 HA/multi-tenancy, TOTP/SSO, Windows/macOS agent, WMI/IPMI/vSphere.
 500 devices / 5,000 checks is a **design target, not a claim** until
@@ -153,6 +177,7 @@ bash tests/e2e.sh
 pip install pysnmp pysnmpcrypto   # independent interop, optional
 python3 tests/interop_pysnmp.py
 python3 tests/interop_live_pysnmp.py
+python3 tests/interop_trap_pysnmp.py   # v3 trap sender interop
 ```
 
 ## Contributors

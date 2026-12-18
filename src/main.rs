@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! ForgeProbe v0.2 — lightweight network monitoring, one binary.
+//! ForgeProbe v0.3 — lightweight network monitoring, one binary.
 //! Read-only monitoring only: no SNMP SET, no device config, no SSH commands.
 use axum::{
     extract::{Path, Query, State},
@@ -24,7 +24,8 @@ use std::{
 };
 use tokio::sync::{broadcast, Semaphore};
 
-const VERSION: &str = "0.2.0";
+const VERSION: &str = "0.3.0";
+mod receiver;
 mod snmp3;
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -130,6 +131,7 @@ struct App {
     rate: Mutex<HashMap<String, Vec<i64>>>,
     discovery_cancel: Mutex<HashSet<String>>,
     setup_token_hash: Mutex<Option<String>>,
+    receiver: Mutex<ReceiverRuntime>,
     started: i64,
 }
 type Shared = Arc<App>;
@@ -193,6 +195,45 @@ PRAGMA user_version=1;
             let _ = conn.execute(&format!("ALTER TABLE devices ADD COLUMN {col}"), []);
         }
         let _ = conn.execute_batch("PRAGMA user_version=2;");
+    }
+    if v < 3 {
+        // v3: trap/syslog receiver. Event != alert separate objects.
+        let _ = conn.execute_batch(r#"
+CREATE TABLE IF NOT EXISTS event_rules(id TEXT PRIMARY KEY, name TEXT, kind TEXT, priority INTEGER DEFAULT 100,
+  enabled INTEGER DEFAULT 1, action TEXT DEFAULT 'alert', oid_prefix TEXT DEFAULT '',
+  severity_max INTEGER, pattern TEXT DEFAULT '', pair_group TEXT DEFAULT '',
+  hit_count INTEGER DEFAULT 0, created INTEGER, updated INTEGER);
+CREATE TABLE IF NOT EXISTS event_alerts(id TEXT PRIMARY KEY, rule_id TEXT, pair_key TEXT,
+  device_id TEXT, device_key TEXT, instance_key TEXT DEFAULT '', state TEXT DEFAULT 'OK',
+  since INTEGER, ack_until INTEGER, ack_by TEXT, silence_until INTEGER,
+  last_event_seq INTEGER, event_count INTEGER DEFAULT 0, transition_seq INTEGER DEFAULT 0,
+  message TEXT, created INTEGER, updated INTEGER,
+  UNIQUE(pair_key, device_key, instance_key));
+CREATE TABLE IF NOT EXISTS alert_lifecycle(id INTEGER PRIMARY KEY AUTOINCREMENT, alert_id TEXT,
+  ts INTEGER, from_state TEXT, to_state TEXT, event_seq INTEGER, actor TEXT, note TEXT);
+CREATE INDEX IF NOT EXISTS idx_event_alerts_state ON event_alerts(state, since);
+CREATE INDEX IF NOT EXISTS idx_lifecycle_alert ON alert_lifecycle(alert_id, ts);
+"#);
+        for col in ["device_id TEXT", "source_ip TEXT DEFAULT ''", "truncated INTEGER DEFAULT 0"] {
+            let _ = conn.execute(&format!("ALTER TABLE events ADD COLUMN {col}"), []);
+        }
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_events_kind_ts ON events(kind, ts);
+             CREATE INDEX IF NOT EXISTS idx_events_device_ts ON events(device_id, ts);
+             PRAGMA user_version=3;");
+        // Generic trap pack (own authored rules, Checkmk-EC-inspired behaviour).
+        let t = now();
+        for (id, name, pri, action, oid, pair) in [
+            ("rule_generic_linkdown", "Generic linkDown", 10, "alert", "1.3.6.1.6.3.1.1.5.3", "generic-link"),
+            ("rule_generic_linkup", "Generic linkUp clear", 11, "clear", "1.3.6.1.6.3.1.1.5.4", "generic-link"),
+            ("rule_generic_coldstart", "Generic coldStart", 20, "alert", "1.3.6.1.6.3.1.1.5.1", "generic-coldstart"),
+            ("rule_generic_authfailure", "Generic authenticationFailure", 30, "alert", "1.3.6.1.6.3.1.1.5.5", "generic-authfailure"),
+        ] {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO event_rules(id,name,kind,priority,enabled,action,oid_prefix,severity_max,pattern,pair_group,hit_count,created,updated)
+                 VALUES(?1,?2,'trap',?3,1,?4,?5,NULL,'',?6,0,?7,?7)",
+                params![id, name, pri, action, oid, pair, t]);
+        }
     }
 }
 
@@ -1067,7 +1108,13 @@ fn secret_field(secret: &str, field: &str) -> Option<String> {
         .and_then(|v| v.get(field).and_then(|c| c.as_str()).map(|c| c.to_string()))
 }
 fn community_from_secret(secret: &str) -> String {
-    secret_field(secret, "community").unwrap_or_else(|| secret.to_string())
+    if let Some(c) = secret_field(secret, "community") { return c; }
+    // JSON v3 secret (auth_password/priv_password) is never a community.
+    if secret_field(secret, "auth_password").is_some()
+        || secret_field(secret, "priv_password").is_some() {
+        return String::new();
+    }
+    secret.to_string()
 }
 fn v3_config_from_secret(
     username: &str, auth_name: &str, priv_name: &str, context: &str, secret: Option<&str>,
@@ -1674,20 +1721,902 @@ fn rollup_and_retention(app: &Shared) {
     let _ = conn.execute("DELETE FROM rollups WHERE period=300 AND bucket < ?1", params![now() - 90 * 86400]);
     let _ = conn.execute("DELETE FROM rollups WHERE period=3600 AND bucket < ?1", params![now() - 365 * 86400]);
     let _ = conn.execute("DELETE FROM rollups WHERE period=86400 AND bucket < ?1", params![now() - 730 * 86400]);
+    // Receiver event retention: age + row cap, unknown bucket smaller.
+    {
+        let cfg: ReceiverConfig = setting_get(&conn, "receiver_config")
+            .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut deleted = 0usize;
+        deleted += conn.execute(
+            "DELETE FROM events WHERE kind IN ('trap','syslog') AND device_id IS NOT NULL AND ts < ?1",
+            params![now() - cfg.retention_days * 86400]).unwrap_or(0);
+        deleted += conn.execute(
+            "DELETE FROM events WHERE kind IN ('trap','syslog') AND device_id IS NULL AND ts < ?1",
+            params![now() - cfg.unknown_retention_days * 86400]).unwrap_or(0);
+        let total: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE kind IN ('trap','syslog')", [], |r| r.get(0)).unwrap_or(0);
+        if total > cfg.max_events {
+            deleted += conn.execute(
+                "DELETE FROM events WHERE seq IN (SELECT seq FROM events
+                 WHERE kind IN ('trap','syslog') ORDER BY seq ASC LIMIT ?1)",
+                params![(total - cfg.max_events).min(5000)]).unwrap_or(0);
+        }
+        if deleted > 0 {
+            drop(conn);
+            app.receiver.lock().unwrap().truncated_history = true;
+            let conn = app.db.lock().unwrap();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            return;
+        }
+    }
     let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+}
+
+// ---------- trap + syslog receiver (v0.3 experimental) ----------
+use receiver::{allowlisted, extract_frames, generic_trap_name, instance_key, parse_syslog,
+    parse_trap_v1_v2c, peek_v3, peek_version, sanitize, varbinds_json, Counters, ParsedEvent,
+    ReceiverConfig, TokenBuckets, Varbind, MAX_PACKET};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc::{sync_channel, Receiver as MpscReceiver, SyncSender, TrySendError};
+
+#[derive(Clone)]
+struct DeviceAuth {
+    id: String,
+    name: String,
+    host_ip: Option<IpAddr>,
+    snmp_version: String,
+    secret: String,
+    username: String,
+    auth_protocol: String,
+    priv_protocol: String,
+    context: String,
+}
+struct ReceiverRuntime {
+    config: ReceiverConfig,
+    running: bool,
+    degraded: String,
+    stop: Arc<AtomicBool>,
+    queue_tx: Option<SyncSender<ParsedEvent>>,
+    counters: Arc<Counters>,
+    auth_cache: Arc<Mutex<(i64, Vec<DeviceAuth>)>>,
+    inform_cache: Arc<Mutex<HashMap<String, i64>>>,
+    engine_cache: Arc<Mutex<HashMap<String, (i64, i64)>>>,
+    truncated_history: bool,
+    engine_id: Vec<u8>,
+    engine_boots: i64,
+}
+impl ReceiverRuntime {
+    fn new() -> Self {
+        ReceiverRuntime {
+            config: ReceiverConfig::default(), running: false, degraded: String::new(),
+            stop: Arc::new(AtomicBool::new(true)), queue_tx: None,
+            counters: Arc::new(Counters::default()),
+            auth_cache: Arc::new(Mutex::new((0, vec![]))),
+            inform_cache: Arc::new(Mutex::new(HashMap::new())),
+            engine_cache: Arc::new(Mutex::new(HashMap::new())),
+            truncated_history: false,
+            engine_id: vec![], engine_boots: 1,
+        }
+    }
+}
+fn receiver_config_load(app: &Shared) -> ReceiverConfig {
+    let conn = app.db.lock().unwrap();
+    setting_get(&conn, "receiver_config")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+fn auth_cache_refresh(app: &Shared, cache: &Arc<Mutex<(i64, Vec<DeviceAuth>)>>) -> Vec<DeviceAuth> {
+    {
+        let g = cache.lock().unwrap();
+        if now() - g.0 < 5 && g.0 != 0 { return g.1.clone(); }
+    }
+    let rows: Vec<(String, String, String, String, String, String, String, String, String)> = {
+        let conn = app.db.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id,name,host,COALESCE(snmp_version,''),COALESCE(secret_id,''),COALESCE(snmp_username,''),
+                    COALESCE(snmp_auth_protocol,''),COALESCE(snmp_priv_protocol,''),COALESCE(snmp_context,'')
+             FROM devices LIMIT 5000") { Ok(s) => s, Err(_) => return vec![] };
+        let r = stmt.query_map([], |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?, row.get::<_, String>(7)?, row.get::<_, String>(8)?)));
+        match r { Ok(rows) => rows.filter_map(|x| x.ok()).collect(), Err(_) => vec![] }
+    };
+    let devices: Vec<DeviceAuth> = rows.into_iter().map(|(id, name, host, ver, sid, user, auth, privp, ctx)| {
+        let secret = if sid.is_empty() { String::new() } else { get_secret(app, &sid).unwrap_or_default() };
+        DeviceAuth {
+            id, name, host_ip: host.parse().ok(), snmp_version: ver, secret,
+            username: user, auth_protocol: auth, priv_protocol: privp, context: ctx,
+        }
+    }).collect();
+    *cache.lock().unwrap() = (now(), devices.clone());
+    devices
+}
+fn match_device(devices: &[DeviceAuth], ip: IpAddr) -> Option<DeviceAuth> {
+    devices.iter().find(|d| d.host_ip == Some(ip)).cloned()
+}
+fn queue_event(tx: &SyncSender<ParsedEvent>, counters: &receiver::StageCounters, ev: ParsedEvent) -> bool {
+    counters.inc(&counters.accepted);
+    match tx.try_send(ev) {
+        Ok(()) => { counters.inc(&counters.queued); true }
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            counters.inc(&counters.dropped);
+            false
+        }
+    }
+}
+fn trap_event(source: SocketAddr, device: Option<&DeviceAuth>, trap_oid: &str, uptime: Option<u64>,
+              vbs: &[Varbind], extra: Value) -> ParsedEvent {
+    let name = generic_trap_name(trap_oid).unwrap_or("trap");
+    let inst = instance_key(vbs);
+    let mut data = json!({
+        "trap_oid": trap_oid, "trap_name": name, "sys_uptime": uptime,
+        "instance_key": inst, "varbinds": varbinds_json(vbs),
+        "source_ip": source.ip().to_string(),
+        "device_id": device.map(|d| d.id.clone()),
+        "device_name": device.map(|d| d.name.clone()),
+    });
+    if let (Some(o), Some(e)) = (data.as_object_mut(), extra.as_object()) {
+        for (k, v) in e { o.insert(k.clone(), v.clone()); }
+    }
+    ParsedEvent {
+        kind: "trap".into(), source_ip: source.ip().to_string(),
+        device_id: device.map(|d| d.id.clone()),
+        message: sanitize(&format!("{} {} from {}{}", name, trap_oid,
+            device.map(|d| d.name.as_str()).unwrap_or("unknown"),
+            if inst.is_empty() { String::new() } else { format!(" {inst}") })),
+        data, trap_oid: trap_oid.to_string(), instance_key: inst,
+        severity: None, received_at: now(),
+    }
+}
+fn snmp_value_to_varbind(oid: Vec<u32>, v: &SnmpValue) -> Varbind {
+    let (value, ty) = match v {
+        SnmpValue::Int(i) => (json!(i), "integer"),
+        SnmpValue::Counter(c) => (json!(c), "counter"),
+        SnmpValue::Str(s) => (json!(sanitize(s)), "octet_string"),
+        SnmpValue::Oid(o) => (json!(receiver::oid_string(o)), "oid"),
+        SnmpValue::Null => (Value::Null, "null"),
+        SnmpValue::Other(t) => (json!({"tag": t}), "other"),
+    };
+    Varbind { oid, value, value_type: ty.into() }
+}
+#[allow(clippy::too_many_arguments)]
+fn handle_trap_packet(app: &Shared, cfg: &ReceiverConfig, counters: &Arc<Counters>,
+                      tx: &SyncSender<ParsedEvent>, cache: &Arc<Mutex<(i64, Vec<DeviceAuth>)>>,
+                      inform_cache: &Arc<Mutex<HashMap<String, i64>>>,
+                      engine_cache: &Arc<Mutex<HashMap<String, (i64, i64)>>>,
+                      sock: &UdpSocket, buf: &[u8], source: SocketAddr,
+                      recv_engine_id: &[u8], recv_boots: i64, recv_time: i64) {
+    let c = &counters.trap;
+    c.inc(&c.received);
+    c.last_received.store(now() as u64, AtomicOrdering::Relaxed);
+    if !allowlisted(&cfg.allowlist, source.ip()) {
+        c.inc(&c.rejected); c.inc(&c.not_allowlisted);
+        return;
+    }
+    let version = match peek_version(buf) {
+        Some(v) => v,
+        None => { c.inc(&c.rejected); c.inc(&c.parse_failed); return; }
+    };
+    let devices = auth_cache_refresh(app, cache);
+    let device = match_device(&devices, source.ip());
+    if version == 3 {
+        handle_trap_v3(cfg, counters, tx, inform_cache, engine_cache, sock, buf, source, device,
+            recv_engine_id, recv_boots, recv_time);
+        return;
+    }
+    let pkt = match parse_trap_v1_v2c(buf) {
+        Ok(p) => p,
+        Err(_) => { c.inc(&c.rejected); c.inc(&c.parse_failed); return; }
+    };
+    // Auth: matched device must have community secret matching exactly.
+    // Unknown source only when explicitly allowed; never alert-clear.
+    match &device {
+        Some(d) => {
+            let expected = community_from_secret(&d.secret);
+            if d.secret.is_empty() || expected.is_empty() || expected != pkt.community {
+                c.inc(&c.rejected); c.inc(&c.auth_failed);
+                return;
+            }
+        }
+        None => {
+            if !cfg.allow_unknown_sources {
+                c.inc(&c.rejected); c.inc(&c.auth_failed);
+                return;
+            }
+        }
+    }
+    let is_inform = pkt.pdu_tag == 0xa6;
+    if is_inform {
+        let key = format!("v2c:{}:{}:{}", device.as_ref().map(|d| d.id.as_str()).unwrap_or("unknown"), source.ip(), pkt.request_id);
+        // community itself never stored; key uses length only + request id.
+        let dup = {
+            let mut g = inform_cache.lock().unwrap();
+            g.retain(|_, ts| now() - *ts < 120);
+            if g.len() > 10000 { g.clear(); }
+            if g.contains_key(&key) { true } else { g.insert(key, now()); false }
+        };
+        if dup {
+            c.inc(&c.duplicate);
+            send_inform_response_v2c(sock, source, &pkt);
+            return;
+        }
+    }
+    let ev = trap_event(source, device.as_ref(), &pkt.trap_oid, pkt.uptime, &pkt.varbinds,
+        json!({"snmp_version": if pkt.version == 0 {"v1"} else {"v2c"},
+               "pdu": if is_inform {"inform"} else {"trap"},
+               "enterprise": pkt.enterprise, "agent_addr": pkt.agent_addr,
+               "generic": pkt.generic, "specific": pkt.specific,
+               "unknown_source": device.is_none()}));
+    // INFORM ack = queued (documented guarantee), response after queue accept.
+    if queue_event(tx, c, ev) && is_inform {
+        send_inform_response_v2c(sock, source, &pkt);
+    }
+}
+fn send_response_connected(sock: &UdpSocket, source: SocketAddr, packet: &[u8]) {
+    // Primary: reply from the receiver socket (correct source port).
+    // Fallback: connected ephemeral socket where unconnected sendto is
+    // restricted (build VM). Destination is always the authenticated
+    // source only — never a reflector.
+    if sock.send_to(packet, source).is_ok() {
+        return;
+    }
+    if let Ok(s) = UdpSocket::bind(if source.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }) {
+        if s.connect(source).is_ok() {
+            let _ = s.send(packet);
+        }
+    }
+}
+fn send_inform_response_v2c(sock: &UdpSocket, source: SocketAddr, pkt: &receiver::TrapPacket) {
+    // Only outbound receiver packet: authenticated + allowlisted INFORM response.
+    let mut vbs = Vec::new();
+    for vb in &pkt.varbinds {
+        let val = match &vb.value {
+            Value::String(s) if vb.value_type == "oid" => {
+                oid_parse(s).map(|o| oid_encode(&o)).unwrap_or_else(|| ber_tlv(0x05, &[]))
+            }
+            Value::String(s) => ber_tlv(0x04, s.as_bytes()),
+            Value::Number(n) => ber_int(n.as_i64().unwrap_or(0)),
+            _ => ber_tlv(0x05, &[]),
+        };
+        vbs.extend(ber_tlv(0x30, &[oid_encode(&vb.oid), val].concat()));
+    }
+    let mut pdu_content = Vec::new();
+    pdu_content.extend(ber_int(pkt.request_id));
+    pdu_content.extend(ber_int(0));
+    pdu_content.extend(ber_int(0));
+    pdu_content.extend(ber_tlv(0x30, &vbs));
+    let mut msg = Vec::new();
+    msg.extend(ber_int(1));
+    msg.extend(ber_tlv(0x04, pkt.community.as_bytes()));
+    msg.extend(ber_tlv(0xa2, &pdu_content));
+    send_response_connected(sock, source, &ber_tlv(0x30, &msg));
+}
+#[allow(clippy::too_many_arguments)]
+fn handle_trap_v3(cfg: &ReceiverConfig, counters: &Arc<Counters>,
+                  tx: &SyncSender<ParsedEvent>,
+                  inform_cache: &Arc<Mutex<HashMap<String, i64>>>,
+                  engine_cache: &Arc<Mutex<HashMap<String, (i64, i64)>>>,
+                  sock: &UdpSocket, buf: &[u8], source: SocketAddr, device: Option<DeviceAuth>,
+                  recv_engine_id: &[u8], recv_boots: i64, recv_time: i64) {
+    let c = &counters.trap;
+    let (username, sender_engine, flags, msg_id) = match receiver::peek_v3_full(buf) {
+        Some(v) => v,
+        None => { c.inc(&c.rejected); c.inc(&c.parse_failed); return; }
+    };
+    // INFORM engine discovery: noAuth probe with empty user/engine gets a
+    // Report unknownEngineIDs carrying OUR authoritative engineID/boots/time.
+    // This is not an event and not an auth failure.
+    if flags & 0x01 == 0 && username.is_empty() {
+        let report_cfg = snmp3::V3Config {
+            username: String::new(), auth: snmp3::AuthProto::None,
+            auth_password: String::new(), priv_proto: snmp3::PrivProto::None,
+            priv_password: String::new(), context_name: String::new(),
+        };
+        let engine = snmp3::EngineState {
+            engine_id: recv_engine_id.to_vec(), boots: recv_boots,
+            time: recv_time, learned_unix: now(),
+        };
+        // Echo discovery request-id if parseable (plaintext scopedPDU).
+        let req_id = {
+            let outer = receiver::read_tlv(buf, 0, 0).ok();
+            let mut rid = 1i64;
+            if let Some(o) = outer {
+                if let Ok(ver) = receiver::read_tlv(o.content, 0, 1) {
+                    if let Ok(global) = receiver::read_tlv(o.content, ver.total, 1) {
+                        if let Ok(sec) = receiver::read_tlv(o.content, ver.total + global.total, 1) {
+                            if let Ok(scoped) = receiver::read_tlv(o.content, ver.total + global.total + sec.total, 1) {
+                                if let Ok(ctx) = receiver::read_tlv(scoped.content, 0, 2) {
+                                    if let Ok(ctxn) = receiver::read_tlv(scoped.content, ctx.total, 2) {
+                                        if let Ok((_, rid2, _, _)) = snmp3::parse_pdu_full(
+                                            scoped.content, ctx.total + ctxn.total) {
+                                            rid = rid2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            rid
+        };
+        let vb = ber_tlv(0x30, &[oid_encode(&[1,3,6,1,6,3,15,1,1,4,0]),
+            ber_tlv(0x41, &[1])].concat());
+        let mut pdu_content = Vec::new();
+        pdu_content.extend(ber_int(req_id));
+        pdu_content.extend(ber_int(0));
+        pdu_content.extend(ber_int(0));
+        pdu_content.extend(ber_tlv(0x30, &vb));
+        let pdu = ber_tlv(0xa8, &pdu_content);
+        let scoped = snmp3::scoped_pdu(recv_engine_id, "", &pdu);
+        let mut salt = 1u64;
+        let packet = snmp3::build_message(&report_cfg, &engine, &[], &[], &mut salt, msg_id, &scoped, false);
+        send_response_connected(sock, source, &packet);
+        return;
+    }
+    // v3 requires matched device + username; unknown v3 never accepted.
+    let d = match device {
+        Some(d) if d.username == username && !username.is_empty() => d,
+        _ => { c.inc(&c.rejected); c.inc(&c.auth_failed); return; }
+    };
+    if flags & 0x03 != 0x03 {
+        c.inc(&c.rejected); c.inc(&c.auth_failed);
+        return; // receiver accepts v3 authPriv only (plan v2); authNoPriv/noAuth rejected+counted
+    }
+    let v3cfg = match v3_config_from_secret(&d.username, &d.auth_protocol, &d.priv_protocol, &d.context, Some(&d.secret)) {
+        Ok(v) => v,
+        Err(_) => { c.inc(&c.rejected); c.inc(&c.auth_failed); return; }
+    };
+    // parse_message localizes keys against sender authoritative engineID
+    // found in packet (RFC 3414), NOT polling-discovered engine state.
+    let parsed = match snmp3::parse_message(&v3cfg, buf) {
+        Ok(p) => p,
+        Err(_) => { c.inc(&c.rejected); c.inc(&c.auth_failed); return; }
+    };
+    if parsed.context_name != d.context {
+        c.inc(&c.rejected); c.inc(&c.auth_failed);
+        return;
+    }
+    if parsed.pdu_tag != 0xa7 && parsed.pdu_tag != 0xa6 {
+        c.inc(&c.rejected); c.inc(&c.parse_failed);
+        return;
+    }
+    // Replay / boots handling per (user, sender engine).
+    let engine_key = format!("{}:{}", username, hex::encode(&sender_engine));
+    let reboot;
+    {
+        let mut g = engine_cache.lock().unwrap();
+        if g.len() > 10000 { g.clear(); }
+        match g.get(&engine_key).copied() {
+            Some((boots, etime)) => {
+                if parsed.engine.boots < boots {
+                    reboot = true; // accept auth-valid, flag reboot
+                } else if parsed.engine.boots == boots && parsed.engine.time < etime - 150 {
+                    c.inc(&c.rejected); c.inc(&c.auth_failed);
+                    return; // replay window
+                } else { reboot = false; }
+            }
+            None => reboot = false,
+        }
+        g.insert(engine_key, (parsed.engine.boots, parsed.engine.time));
+    }
+    let vbs: Vec<Varbind> = parsed.varbinds.iter()
+        .map(|(oid, v)| snmp_value_to_varbind(oid.clone(), v)).collect();
+    let mut trap_oid = String::new();
+    let mut uptime = None;
+    for vb in &vbs {
+        if vb.oid == [1,3,6,1,6,3,1,1,4,1,0] { trap_oid = vb.value.as_str().unwrap_or("").to_string(); }
+        if vb.oid == [1,3,6,1,2,1,1,3,0] { uptime = vb.value.as_u64(); }
+    }
+    if trap_oid.is_empty() { c.inc(&c.rejected); c.inc(&c.parse_failed); return; }
+    let is_inform = parsed.pdu_tag == 0xa6;
+    if is_inform {
+        let key = format!("v3:{}:{}:{}:{}", hex::encode(&sender_engine), username, parsed.request_id, source.ip());
+        let dup = {
+            let mut g = inform_cache.lock().unwrap();
+            g.retain(|_, ts| now() - *ts < 120);
+            if g.len() > 10000 { g.clear(); }
+            if g.contains_key(&key) { true } else { g.insert(key, now()); false }
+        };
+        if dup {
+            c.inc(&c.duplicate);
+            send_inform_response_v3(sock, source, &v3cfg, &parsed);
+            return;
+        }
+    }
+    let ev = trap_event(source, Some(&d), &trap_oid, uptime, &vbs,
+        json!({"snmp_version": "v3", "pdu": if is_inform {"inform"} else {"trap"},
+               "username": username, "sender_engine_id": hex::encode(&sender_engine),
+               "engine_boots": parsed.engine.boots, "engine_time": parsed.engine.time,
+               "reboot_flag": reboot, "unknown_source": false}));
+    if queue_event(tx, c, ev) && is_inform {
+        send_inform_response_v3(sock, source, &v3cfg, &parsed);
+    }
+    let _ = cfg;
+}
+fn send_inform_response_v3(sock: &UdpSocket, source: SocketAddr, cfg: &snmp3::V3Config, parsed: &snmp3::ParsedV3) {
+    let oids: Vec<Vec<u32>> = parsed.varbinds.iter().map(|(o, _)| o.clone()).collect();
+    let pdu = snmp3::build_pdu(0xa2, parsed.request_id, 0, 0, &oids);
+    let scoped = snmp3::scoped_pdu(&parsed.context_engine_id, &parsed.context_name, &pdu);
+    let auth_key = snmp3::localized_key(cfg.auth, &cfg.auth_password, &parsed.engine.engine_id);
+    let priv_pw = if cfg.priv_password.is_empty() { &cfg.auth_password } else { &cfg.priv_password };
+    let priv_k = snmp3::priv_key(cfg.auth, cfg.priv_proto, priv_pw, &parsed.engine.engine_id);
+    let mut salt = (now() as u64) ^ 0x5a5a_1234;
+    let packet = snmp3::build_message(cfg, &parsed.engine, &auth_key, &priv_k,
+        &mut salt, parsed.msg_id, &scoped, false);
+    send_response_connected(sock, source, &packet);
+}
+fn handle_syslog_bytes(cfg: &ReceiverConfig, counters: &Arc<Counters>,
+                       tx: &SyncSender<ParsedEvent>, cache: &Arc<Mutex<(i64, Vec<DeviceAuth>)>>,
+                       app: &Shared, raw: &[u8], source: SocketAddr, transport: &str) {
+    let c = &counters.syslog;
+    c.inc(&c.received);
+    c.last_received.store(now() as u64, AtomicOrdering::Relaxed);
+    if !allowlisted(&cfg.allowlist, source.ip()) {
+        c.inc(&c.rejected); c.inc(&c.not_allowlisted);
+        return;
+    }
+    let parsed = parse_syslog(raw);
+    if parsed.parse_failed { c.inc(&c.parse_failed); }
+    let devices = auth_cache_refresh(app, cache);
+    let device = match_device(&devices, source.ip());
+    if device.is_none() && !cfg.allow_unknown_sources {
+        c.inc(&c.rejected); c.inc(&c.auth_failed);
+        return;
+    }
+    let ev = ParsedEvent {
+        kind: "syslog".into(), source_ip: source.ip().to_string(),
+        device_id: device.as_ref().map(|d| d.id.clone()),
+        message: sanitize(&format!("syslog sev{} {} {}: {}",
+            parsed.severity.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+            parsed.hostname, parsed.app, parsed.message)),
+        data: json!({"facility": parsed.facility, "severity": parsed.severity,
+            "hostname": parsed.hostname, "app": parsed.app, "message": parsed.message,
+            "sender_ts": parsed.sender_ts, "format": parsed.format,
+            "parse_failed": parsed.parse_failed, "transport": transport,
+            "source_ip": source.ip().to_string(),
+            "device_id": device.as_ref().map(|d| d.id.clone()),
+            "unknown_source": device.is_none()}),
+        trap_oid: String::new(), instance_key: String::new(),
+        severity: parsed.severity, received_at: now(),
+    };
+    queue_event(tx, c, ev);
+}
+
+struct EventRule {
+    id: String, name: String, kind: String, priority: i64, action: String,
+    oid_prefix: String, severity_max: Option<i64>, pattern: String,
+    pair_group: String, regex: Option<regex::Regex>,
+}
+fn load_rules(conn: &Connection) -> Vec<EventRule> {
+    let mut stmt = match conn.prepare(
+        "SELECT id,name,kind,priority,action,oid_prefix,severity_max,pattern,pair_group
+         FROM event_rules WHERE enabled=1 ORDER BY priority ASC, created ASC LIMIT 200") {
+        Ok(s) => s, Err(_) => return vec![],
+    };
+    let rows = stmt.query_map([], |r| Ok((
+        r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+        r.get::<_, i64>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+        r.get::<_, Option<i64>>(6)?, r.get::<_, String>(7)?, r.get::<_, String>(8)?)));
+    let raw: Vec<_> = match rows { Ok(r) => r.filter_map(|x| x.ok()).collect(), Err(_) => vec![] };
+    raw.into_iter().map(|(id, name, kind, priority, action, oid_prefix, severity_max, pattern, pair_group)| {
+        let regex = if pattern.is_empty() { None } else {
+            regex::RegexBuilder::new(&pattern).size_limit(1 << 20).build().ok()
+        };
+        EventRule { id, name, kind, priority, action, oid_prefix, severity_max, pattern, pair_group, regex }
+    }).collect()
+}
+fn rule_matches(rule: &EventRule, ev: &ParsedEvent) -> bool {
+    if rule.kind != "any" && rule.kind != ev.kind { return false; }
+    if !rule.oid_prefix.is_empty() {
+        let prefix = rule.oid_prefix.trim_end_matches('.');
+        if ev.trap_oid != prefix && !ev.trap_oid.starts_with(&format!("{prefix}.")) { return false; }
+    }
+    if let Some(max) = rule.severity_max {
+        match ev.severity { Some(s) if s <= max => {}, _ => return false }
+    }
+    if !rule.pattern.is_empty() {
+        match &rule.regex {
+            Some(re) => {
+                let hay = &ev.message[..ev.message.len().min(8192)];
+                if !re.is_match(hay) { return false; }
+            }
+            None => return false,
+        }
+    }
+    true
+}
+fn receiver_writer(app: Shared, rx: MpscReceiver<ParsedEvent>, counters: Arc<Counters>, stop: Arc<AtomicBool>) {
+    loop {
+        let first = match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(ev) => ev,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if stop.load(AtomicOrdering::Relaxed) { break; }
+                continue;
+            }
+            Err(_) => break,
+        };
+        let mut batch = vec![first];
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while batch.len() < 100 && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(5)) {
+                Ok(ev) => batch.push(ev),
+                Err(_) => break,
+            }
+        }
+        // Load notification channels BEFORE taking DB lock (entity_list locks).
+        let channels = entity_list(&app, "notifications");
+        let mut transitions: Vec<(String, String, String, String, i64)> = vec![]; // alert_id, from, to, message, seq
+        let mut sse: Vec<String> = vec![];
+        {
+            let conn = app.db.lock().unwrap();
+            let rules = load_rules(&conn);
+            let _ = conn.execute_batch("BEGIN IMMEDIATE");
+            for ev in &batch {
+                let truncated = ev.message.len() >= 8192;
+                let corr = new_id("corr");
+                let source = ev.device_id.clone().unwrap_or_else(|| ev.source_ip.clone());
+                let _ = conn.execute(
+                    "INSERT INTO events(ts,kind,source,message,correlation_id,data_json,device_id,source_ip,truncated)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    params![ev.received_at, ev.kind, source, ev.message, corr, ev.data.to_string(),
+                            ev.device_id, ev.source_ip, truncated as i64]);
+                let seq = conn.last_insert_rowid();
+                let ctr = if ev.kind == "trap" { &counters.trap } else { &counters.syslog };
+                ctr.inc(&ctr.persisted);
+                sse.push(json!({"kind":ev.kind,"source":source,"message":ev.message,"ts":ev.received_at,"seq":seq}).to_string());
+                // Ordered first-match rules.
+                for rule in &rules {
+                    if !rule_matches(rule, ev) { continue; }
+                    let _ = conn.execute("UPDATE event_rules SET hit_count=hit_count+1 WHERE id=?1", params![rule.id]);
+                    if rule.action == "discard" {
+                        ctr.inc(&ctr.discarded_by_rule);
+                        break;
+                    }
+                    if rule.action == "event" { break; }
+                    let pair_key = if rule.pair_group.is_empty() { rule.id.clone() } else { rule.pair_group.clone() };
+                    let device_key = ev.device_id.clone().unwrap_or_else(|| format!("ip:{}", ev.source_ip));
+                    if rule.action == "clear" && ev.device_id.is_none() {
+                        break; // clear only from matched device (spoof guard)
+                    }
+                    let existing: Option<(String, String, i64)> = conn.query_row(
+                        "SELECT id,state,transition_seq FROM event_alerts
+                         WHERE pair_key=?1 AND device_key=?2 AND instance_key=?3",
+                        params![pair_key, device_key, ev.instance_key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().ok().flatten();
+                    let (alert_id, from_state, seq_no) = match existing {
+                        Some(v) => v,
+                        None => {
+                            let id = new_id("ealert");
+                            let _ = conn.execute(
+                                "INSERT INTO event_alerts(id,rule_id,pair_key,device_id,device_key,instance_key,state,since,last_event_seq,event_count,transition_seq,message,created,updated)
+                                 VALUES(?1,?2,?3,?4,?5,?6,'OK',?7,?8,0,0,?9,?7,?7)",
+                                params![id, rule.id, pair_key, ev.device_id, device_key, ev.instance_key,
+                                        ev.received_at, seq, ev.message]);
+                            (id, "OK".to_string(), 0)
+                        }
+                    };
+                    let to_state = if rule.action == "clear" { "OK" } else { "PROBLEM" };
+                    let _ = conn.execute(
+                        "UPDATE event_alerts SET last_event_seq=?1,event_count=event_count+1,message=?2,updated=?3,rule_id=?4 WHERE id=?5",
+                        params![seq, ev.message, ev.received_at, rule.id, alert_id]);
+                    if from_state != to_state {
+                        let new_seq = seq_no + 1;
+                        let _ = conn.execute(
+                            "UPDATE event_alerts SET state=?1,since=?2,transition_seq=?3 WHERE id=?4",
+                            params![to_state, ev.received_at, new_seq, alert_id]);
+                        let _ = conn.execute(
+                            "INSERT INTO alert_lifecycle(alert_id,ts,from_state,to_state,event_seq,actor,note)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                            params![alert_id, ev.received_at, from_state, to_state, seq, rule.name, ev.message]);
+                        transitions.push((alert_id, from_state, to_state.to_string(), ev.message.clone(), new_seq));
+                    }
+                    break; // first match wins
+                }
+            }
+            let _ = conn.execute_batch("COMMIT");
+        }
+        for msg in sse { let _ = app.events_tx.send(msg); }
+        // Notifications: dedup before enqueue, bounded pending queue.
+        for (alert_id, from, to, message, seq_no) in transitions {
+            log_event(&app, "event_alert_transition", &alert_id,
+                &format!("event alert {from} -> {to}: {message}"), json!({"alert_id": alert_id}));
+            let pending: i64 = {
+                let conn = app.db.lock().unwrap();
+                conn.query_row("SELECT COUNT(*) FROM deliveries WHERE status='pending'", [], |r| r.get(0)).unwrap_or(0)
+            };
+            if pending >= 1000 {
+                counters.trap.inc(&counters.trap.notify_suppressed);
+                continue;
+            }
+            // ack/silence overlay suppresses PROBLEM notification only.
+            let suppressed = {
+                let conn = app.db.lock().unwrap();
+                let row: Option<(Option<i64>, Option<i64>)> = conn.query_row(
+                    "SELECT ack_until,silence_until FROM event_alerts WHERE id=?1",
+                    params![alert_id], |r| Ok((r.get(0)?, r.get(1)?))).optional().ok().flatten();
+                row.map(|(a, s)| to == "PROBLEM"
+                    && (a.map(|t| t > now()).unwrap_or(false) || s.map(|t| t > now()).unwrap_or(false)))
+                    .unwrap_or(false)
+            };
+            if suppressed { continue; }
+            for ch in &channels {
+                if ch.get("enabled").and_then(|v| v.as_bool()) == Some(false) { continue; }
+                let channel_id = ch["id"].as_str().unwrap_or("").to_string();
+                let dedup = format!("ealert:{alert_id}:{seq_no}:{to}:{channel_id}");
+                let payload = json!({"event_alert_id": alert_id, "from": from, "to": to,
+                    "message": message, "ts": now(),
+                    "text": format!("[ForgeProbe] event alert {from} -> {to}: {message}")});
+                let conn = app.db.lock().unwrap();
+                let exists: bool = conn.query_row("SELECT 1 FROM deliveries WHERE dedup_key=?1",
+                    params![dedup], |_| Ok(true)).optional().ok().flatten().unwrap_or(false);
+                if exists { continue; }
+                let _ = conn.execute(
+                    "INSERT INTO deliveries(id,channel_id,alert_id,dedup_key,status,attempts,next_attempt,payload_json,created,updated)
+                     VALUES(?1,?2,?3,?4,'pending',0,?5,?6,?5,?5)",
+                    params![new_id("del"), channel_id, alert_id, dedup, now(), payload.to_string()]);
+            }
+        }
+    }
+}
+fn receiver_stop(app: &Shared) {
+    let (stop, tx) = {
+        let mut rt = app.receiver.lock().unwrap();
+        rt.running = false;
+        rt.queue_tx.take();
+        (rt.stop.clone(), ())
+    };
+    let _ = tx;
+    stop.store(true, AtomicOrdering::Relaxed);
+    // Listener threads poll stop every 200-500ms and exit, closing sockets.
+    std::thread::sleep(Duration::from_millis(600));
+}
+fn bind_addr(bind: &str, port: u16) -> Result<SocketAddr, std::net::AddrParseError> {
+    if bind.contains(':') && !bind.starts_with('[') {
+        format!("[{bind}]:{port}").parse()
+    } else {
+        format!("{bind}:{port}").parse()
+    }
+}
+fn receiver_start(app: &Shared, cfg: ReceiverConfig) -> Result<(), String> {
+    receiver_stop(app);
+    if !cfg.trap_enabled && !cfg.syslog_enabled {
+        let mut rt = app.receiver.lock().unwrap();
+        rt.config = cfg;
+        rt.running = false;
+        rt.degraded = String::new();
+        return Ok(());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    // Receiver authoritative engine for INFORM (RFC 3414: trap sender is
+    // authoritative, INFORM receiver is authoritative). Persist engineID,
+    // increment boots each receiver start.
+    let (engine_id, engine_boots) = {
+        let conn = app.db.lock().unwrap();
+        let eid = setting_get(&conn, "receiver_engine_id")
+            .and_then(|h| hex::decode(h).ok()).filter(|b| !b.is_empty())
+            .unwrap_or_else(|| {
+                let mut b = vec![0x80, 0x00, 0x1f, 0x88];
+                b.extend_from_slice(&rand::random::<[u8; 8]>());
+                setting_set(&conn, "receiver_engine_id", &hex::encode(&b));
+                b
+            });
+        let boots: i64 = setting_get(&conn, "receiver_engine_boots")
+            .and_then(|v| v.parse().ok()).unwrap_or(0) + 1;
+        setting_set(&conn, "receiver_engine_boots", &boots.to_string());
+        (eid, boots)
+    };
+    {
+        let mut rt = app.receiver.lock().unwrap();
+        rt.engine_id = engine_id.clone();
+        rt.engine_boots = engine_boots;
+    }
+    let (tx, rx) = sync_channel::<ParsedEvent>(cfg.queue_capacity);
+    let counters = {
+        let rt = app.receiver.lock().unwrap();
+        rt.counters.clone()
+    };
+    let (cache, inform_cache, engine_cache) = {
+        let rt = app.receiver.lock().unwrap();
+        (rt.auth_cache.clone(), rt.inform_cache.clone(), rt.engine_cache.clone())
+    };
+    // Bind first so failure = degraded, never crash, no half-running state.
+    let trap_sock = if cfg.trap_enabled {
+        let addr: SocketAddr = bind_addr(&cfg.trap_bind, cfg.trap_port)
+            .map_err(|_| "bad trap bind".to_string())?;
+        Some(UdpSocket::bind(addr).map_err(|e| format!(
+            "trap receiver bind {addr} failed: {e} (privileged port? use setcap cap_net_bind_service or high port e.g. 1620)"))?)
+    } else { None };
+    let syslog_udp = if cfg.syslog_enabled {
+        let addr: SocketAddr = bind_addr(&cfg.syslog_bind, cfg.syslog_udp_port)
+            .map_err(|_| "bad syslog bind".to_string())?;
+        Some(UdpSocket::bind(addr).map_err(|e| format!(
+            "syslog UDP bind {addr} failed: {e} (privileged port? use setcap or high port e.g. 5514)"))?)
+    } else { None };
+    let syslog_tcp = if cfg.syslog_enabled {
+        let addr: SocketAddr = bind_addr(&cfg.syslog_bind, cfg.syslog_tcp_port)
+            .map_err(|_| "bad syslog bind".to_string())?;
+        let l = std::net::TcpListener::bind(addr).map_err(|e| format!(
+            "syslog TCP bind {addr} failed: {e} (privileged port? use setcap or high port e.g. 5514)"))?;
+        l.set_nonblocking(true).ok();
+        Some(l)
+    } else { None };
+    {
+        let mut rt = app.receiver.lock().unwrap();
+        rt.config = cfg.clone();
+        rt.running = true;
+        rt.degraded = String::new();
+        rt.stop = stop.clone();
+        rt.queue_tx = Some(tx.clone());
+    }
+    // Writer thread (batched WAL writes).
+    {
+        let app2 = app.clone();
+        let counters2 = counters.clone();
+        let stop2 = stop.clone();
+        std::thread::spawn(move || receiver_writer(app2, rx, counters2, stop2));
+    }
+    if let Some(sock) = trap_sock {
+        sock.set_read_timeout(Some(Duration::from_millis(300))).ok();
+        let (app2, cfg2, counters2, tx2, stop2) =
+            (app.clone(), cfg.clone(), counters.clone(), tx.clone(), stop.clone());
+        let (cache2, inform2, engine2) = (cache.clone(), inform_cache.clone(), engine_cache.clone());
+        let (recv_engine_id, recv_boots, recv_started) = (engine_id.clone(), engine_boots, Instant::now());
+        std::thread::spawn(move || {
+            let mut buckets = TokenBuckets::new(cfg2.rate_per_sec);
+            let mut buf = vec![0u8; MAX_PACKET];
+            while !stop2.load(AtomicOrdering::Relaxed) {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, source)) => {
+                        if !buckets.allow(source.ip()) {
+                            counters2.trap.inc(&counters2.trap.received);
+                            counters2.trap.inc(&counters2.trap.rejected);
+                            counters2.trap.inc(&counters2.trap.rate_limited);
+                            continue;
+                        }
+                        handle_trap_packet(&app2, &cfg2, &counters2, &tx2, &cache2,
+                            &inform2, &engine2, &sock, &buf[..n], source,
+                            &recv_engine_id, recv_boots, recv_started.elapsed().as_secs() as i64);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => continue,
+                    Err(_) => continue,
+                }
+            }
+        });
+    }
+    if let Some(sock) = syslog_udp {
+        sock.set_read_timeout(Some(Duration::from_millis(300))).ok();
+        let (app2, cfg2, counters2, tx2, stop2) =
+            (app.clone(), cfg.clone(), counters.clone(), tx.clone(), stop.clone());
+        let cache2 = cache.clone();
+        std::thread::spawn(move || {
+            let mut buckets = TokenBuckets::new(cfg2.rate_per_sec);
+            let mut buf = vec![0u8; MAX_PACKET];
+            while !stop2.load(AtomicOrdering::Relaxed) {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, source)) => {
+                        if !buckets.allow(source.ip()) {
+                            counters2.syslog.inc(&counters2.syslog.received);
+                            counters2.syslog.inc(&counters2.syslog.rejected);
+                            counters2.syslog.inc(&counters2.syslog.rate_limited);
+                            continue;
+                        }
+                        handle_syslog_bytes(&cfg2, &counters2, &tx2, &cache2, &app2, &buf[..n], source, "udp");
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut => continue,
+                    Err(_) => continue,
+                }
+            }
+        });
+    }
+    if let Some(listener) = syslog_tcp {
+        let (app2, cfg2, counters2, tx2, stop2) =
+            (app.clone(), cfg.clone(), counters.clone(), tx.clone(), stop.clone());
+        let cache2 = cache.clone();
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        std::thread::spawn(move || {
+            while !stop2.load(AtomicOrdering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, source)) => {
+                        if conn_count.load(AtomicOrdering::Relaxed) >= 64 {
+                            counters2.syslog.inc(&counters2.syslog.rejected);
+                            continue;
+                        }
+                        conn_count.fetch_add(1, AtomicOrdering::Relaxed);
+                        let (app3, cfg3, counters3, tx3, stop3, cache3, cc) = (
+                            app2.clone(), cfg2.clone(), counters2.clone(), tx2.clone(),
+                            stop2.clone(), cache2.clone(), conn_count.clone());
+                        std::thread::spawn(move || {
+                            stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+                            let mut buckets = TokenBuckets::new(cfg3.rate_per_sec);
+                            let mut buf: Vec<u8> = Vec::new();
+                            let mut chunk = [0u8; 8192];
+                            let started = Instant::now();
+                            loop {
+                                if stop3.load(AtomicOrdering::Relaxed) || started.elapsed() > Duration::from_secs(3600) { break; }
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&chunk[..n]);
+                                        if buf.len() > MAX_PACKET * 2 {
+                                            counters3.syslog.inc(&counters3.syslog.rejected);
+                                            counters3.syslog.inc(&counters3.syslog.parse_failed);
+                                            break;
+                                        }
+                                        let (frames, used, err) = extract_frames(&buf);
+                                        for frame in frames {
+                                            if buckets.allow(source.ip()) {
+                                                handle_syslog_bytes(&cfg3, &counters3, &tx3, &cache3, &app3, &frame, source, "tcp");
+                                            } else {
+                                                counters3.syslog.inc(&counters3.syslog.received);
+                                                counters3.syslog.inc(&counters3.syslog.rejected);
+                                                counters3.syslog.inc(&counters3.syslog.rate_limited);
+                                            }
+                                        }
+                                        buf.drain(..used);
+                                        if err.is_some() {
+                                            counters3.syslog.inc(&counters3.syslog.rejected);
+                                            counters3.syslog.inc(&counters3.syslog.parse_failed);
+                                            break;
+                                        }
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+                                        || e.kind() == std::io::ErrorKind::TimedOut => {
+                                        if stop3.load(AtomicOrdering::Relaxed) { break; }
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            cc.fetch_sub(1, AtomicOrdering::Relaxed);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        });
+    }
+    Ok(())
+}
+fn receiver_status_json(app: &Shared) -> Value {
+    let rt = app.receiver.lock().unwrap();
+    json!({
+        "config": serde_json::to_value(&rt.config).unwrap_or(json!({})),
+        "running": rt.running,
+        "degraded": rt.degraded,
+        "state": if !rt.degraded.is_empty() { "degraded" }
+                 else if rt.running { "running" } else { "off" },
+        "counters": {"trap": rt.counters.trap.json(), "syslog": rt.counters.syslog.json()},
+        "truncated_history": rt.truncated_history,
+        "inform_ack": "queued (bounded queue accepted), not durably persisted",
+        "receiver_engine_id": hex::encode(&rt.engine_id),
+        "receiver_engine_boots": rt.engine_boots,
+        "experimental": "v0.3 receiver is experimental/lab only; not hardware-verified",
+        "privileged_ports": "162/514 need cap_net_bind_service or use high ports 1620/5514 + redirect; never run whole app as root",
+    })
 }
 
 // ---------- API handlers ----------
 #[derive(Deserialize)]
-struct PageQ { limit: Option<i64>, offset: Option<i64>, q: Option<String> }
+struct PageQ { limit: Option<i64>, offset: Option<i64>, q: Option<String>, kind: Option<String>, device_id: Option<String> }
 fn page(q: &PageQ) -> (i64, i64) {
     (clamp(q.limit.unwrap_or(100), 1, 500), q.offset.unwrap_or(0).max(0))
 }
 
 async fn h_health(State(app): State<Shared>) -> Response {
     let hb = *app.sched_heartbeat.lock().unwrap();
+    let (recv_state, recv_degraded) = {
+        let rt = app.receiver.lock().unwrap();
+        (if !rt.degraded.is_empty() {"degraded"} else if rt.running {"running"} else {"off"}, rt.degraded.clone())
+    };
     ok_json(json!({"status":"ok","version":VERSION,"uptime_s":now()-app.started,
-        "scheduler_heartbeat_age_s": if hb==0 { -1 } else { now()-hb }, "no_ui": app.no_ui}))
+        "scheduler_heartbeat_age_s": if hb==0 { -1 } else { now()-hb }, "no_ui": app.no_ui,
+        "receivers": {"state": recv_state, "degraded": recv_degraded}}))
 }
 async fn h_ready(State(app): State<Shared>) -> Response {
     let ok = { let conn = app.db.lock().unwrap();
@@ -2300,10 +3229,18 @@ async fn h_events_list(State(app): State<Shared>, headers: HeaderMap, Query(q): 
     if let Err(e) = require(&app, &headers, "read") { return e; }
     let (limit, offset) = page(&q);
     let conn = app.db.lock().unwrap();
-    let mut stmt = conn.prepare("SELECT seq,ts,kind,source,message,correlation_id FROM events ORDER BY seq DESC LIMIT ?1 OFFSET ?2").unwrap();
-    let rows = stmt.query_map(params![limit, offset], |r| Ok(json!({"seq":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
+    let kind = q.kind.clone().unwrap_or_default();
+    let device_id = q.device_id.clone().unwrap_or_default();
+    let mut stmt = conn.prepare(
+        "SELECT seq,ts,kind,source,message,correlation_id,device_id,source_ip,truncated,data_json FROM events
+         WHERE (?1='' OR kind=?1) AND (?2='' OR device_id=?2)
+         ORDER BY seq DESC LIMIT ?3 OFFSET ?4").unwrap();
+    let rows = stmt.query_map(params![kind, device_id, limit, offset], |r| Ok(json!({"seq":r.get::<_,i64>(0)?,"ts":r.get::<_,i64>(1)?,
         "kind":r.get::<_,String>(2)?,"source":r.get::<_,String>(3)?,"message":r.get::<_,String>(4)?,
-        "correlation_id":r.get::<_,String>(5)?}))).unwrap();
+        "correlation_id":r.get::<_,String>(5)?,"device_id":r.get::<_,Option<String>>(6)?,
+        "source_ip":r.get::<_,Option<String>>(7)?.unwrap_or_default(),
+        "truncated":r.get::<_,Option<i64>>(8)?.unwrap_or(0)==1,
+        "data":serde_json::from_str::<Value>(&r.get::<_,Option<String>>(9)?.unwrap_or_default()).unwrap_or(json!({}))}))).unwrap();
     ok_json(json!({"items": rows.filter_map(|r| r.ok()).collect::<Vec<_>>()}))
 }
 async fn h_events_stream(State(app): State<Shared>, headers: HeaderMap) -> Response {
@@ -2351,7 +3288,8 @@ async fn h_dashboard(State(app): State<Shared>, headers: HeaderMap) -> Response 
     let devices = count("SELECT COUNT(*) FROM devices");
     let checks = count("SELECT COUNT(*) FROM checks WHERE enabled=1");
     let ok = count("SELECT COUNT(*) FROM alerts WHERE state='OK'");
-    let problem = count("SELECT COUNT(*) FROM alerts WHERE state='PROBLEM'");
+    let problem = count("SELECT COUNT(*) FROM alerts WHERE state='PROBLEM'")
+        + count("SELECT COUNT(*) FROM event_alerts WHERE state='PROBLEM'");
     let unknown = count("SELECT COUNT(*) FROM alerts WHERE state='UNKNOWN'");
     let if_up = count("SELECT COUNT(*) FROM interfaces WHERE oper_status='up'");
     let if_down = count("SELECT COUNT(*) FROM interfaces WHERE oper_status='down' AND admin_status='up'");
@@ -2721,6 +3659,210 @@ async fn h_discovery_import(State(app): State<Shared>, headers: HeaderMap, Path(
     ok_json(json!({"created_device_ids": created}))
 }
 
+// ---------- receivers / event rules / event alerts ----------
+async fn h_receivers_get(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    if let Err(e) = require(&app, &headers, "read") { return e; }
+    ok_json(receiver_status_json(&app))
+}
+async fn h_receivers_put(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let u = match require(&app, &headers, "admin") { Ok(u) => u, Err(e) => return e };
+    let cfg: ReceiverConfig = match serde_json::from_value(body.clone()) {
+        Ok(c) => c,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &format!("bad receiver config: {e}")),
+    };
+    if let Err(e) = cfg.validate() { return err(StatusCode::BAD_REQUEST, &e); }
+    {
+        let conn = app.db.lock().unwrap();
+        setting_set(&conn, "receiver_config", &serde_json::to_string(&cfg).unwrap());
+    }
+    let app2 = app.clone();
+    let cfg2 = cfg.clone();
+    let result = tokio::task::spawn_blocking(move || receiver_start(&app2, cfg2)).await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Ok(()) => {
+            log_event(&app, "receiver_config", &u.username,
+                &format!("trap_enabled={} syslog_enabled={} allowlist={:?}",
+                    cfg.trap_enabled, cfg.syslog_enabled, cfg.allowlist), json!({}));
+            ok_json(receiver_status_json(&app))
+        }
+        Err(e) => {
+            {
+                let mut rt = app.receiver.lock().unwrap();
+                rt.config = cfg;
+                rt.running = false;
+                rt.degraded = e.clone();
+            }
+            log_event(&app, "receiver_degraded", &u.username, &e, json!({}));
+            // Degraded state is reported, not hidden: 200 with state=degraded
+            // so GUI can show actionable bind error.
+            ok_json(receiver_status_json(&app))
+        }
+    }
+}
+fn rule_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
+    Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"kind":r.get::<_,String>(2)?,
+        "priority":r.get::<_,i64>(3)?,"enabled":r.get::<_,i64>(4)?==1,"action":r.get::<_,String>(5)?,
+        "oid_prefix":r.get::<_,String>(6)?,"severity_max":r.get::<_,Option<i64>>(7)?,
+        "pattern":r.get::<_,String>(8)?,"pair_group":r.get::<_,String>(9)?,
+        "hit_count":r.get::<_,i64>(10)?,"created":r.get::<_,i64>(11)?,"updated":r.get::<_,i64>(12)?}))
+}
+const RULE_COLS: &str = "id,name,kind,priority,enabled,action,oid_prefix,severity_max,pattern,pair_group,hit_count,created,updated";
+fn validate_rule(body: &Value) -> Result<(), String> {
+    if body_str(body, "name").is_empty() { return Err("name required".into()); }
+    let kind = body_str(body, "kind");
+    if !["trap", "syslog", "any"].contains(&kind.as_str()) {
+        return Err("kind must be trap|syslog|any".into());
+    }
+    let action = body_str(body, "action");
+    if !["alert", "clear", "discard", "event"].contains(&action.as_str()) {
+        return Err("action must be alert|clear|discard|event".into());
+    }
+    let pattern = body_str(body, "pattern");
+    if pattern.len() > 512 { return Err("pattern max 512 chars".into()); }
+    if !pattern.is_empty() {
+        // Compile-on-save, linear-time regex crate only (no backtracking).
+        regex::RegexBuilder::new(&pattern).size_limit(1 << 20).build()
+            .map_err(|e| format!("bad regex pattern: {e}"))?;
+    }
+    let oid = body_str(body, "oid_prefix");
+    if !oid.is_empty() && oid_parse(&oid).is_none() {
+        return Err("oid_prefix must be a dotted OID".into());
+    }
+    if let Some(s) = body.get("severity_max").and_then(|v| v.as_i64()) {
+        if !(0..=7).contains(&s) { return Err("severity_max must be 0-7".into()); }
+    }
+    Ok(())
+}
+async fn h_rules_list(State(app): State<Shared>, headers: HeaderMap, Query(q): Query<PageQ>) -> Response {
+    if let Err(e) = require(&app, &headers, "read") { return e; }
+    let (limit, offset) = page(&q);
+    let kind = q.q.clone().unwrap_or_default();
+    let conn = app.db.lock().unwrap();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {RULE_COLS} FROM event_rules WHERE (?1='' OR kind=?1 OR kind='any')
+         ORDER BY priority ASC, created ASC LIMIT ?2 OFFSET ?3")).unwrap();
+    let rows = stmt.query_map(params![kind, limit, offset], rule_json).unwrap();
+    ok_json(json!({"items": rows.filter_map(|r| r.ok()).collect::<Vec<_>>()}))
+}
+async fn h_rules_create(State(app): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let u = match require(&app, &headers, "admin") { Ok(u) => u, Err(e) => return e };
+    if let Err(e) = validate_rule(&body) { return err(StatusCode::BAD_REQUEST, &e); }
+    let id = new_id("rule");
+    {
+        let conn = app.db.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM event_rules", [], |r| r.get(0)).unwrap_or(0);
+        if count >= 200 { return err(StatusCode::BAD_REQUEST, "rule cap 200"); }
+        let _ = conn.execute(
+            "INSERT INTO event_rules(id,name,kind,priority,enabled,action,oid_prefix,severity_max,pattern,pair_group,hit_count,created,updated)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?11)",
+            params![id, body_str(&body,"name"), body_str(&body,"kind"),
+                clamp(body_i64(&body,"priority",100), 0, 100000),
+                body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) as i64,
+                body_str(&body,"action"), body_str(&body,"oid_prefix"),
+                body.get("severity_max").and_then(|v| v.as_i64()),
+                body_str(&body,"pattern"), body_str(&body,"pair_group"), now()]);
+    }
+    log_event(&app, "event_rule_created", &u.username, &format!("rule {} {}", id, body_str(&body, "name")), json!({}));
+    ok_json(json!({"id": id}))
+}
+async fn h_rule_update(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let u = match require(&app, &headers, "admin") { Ok(u) => u, Err(e) => return e };
+    if let Err(e) = validate_rule(&body) { return err(StatusCode::BAD_REQUEST, &e); }
+    // Rule edits never rewrite historical events/alerts (no replay in v0.3).
+    let conn = app.db.lock().unwrap();
+    let n = conn.execute(
+        "UPDATE event_rules SET name=?1,kind=?2,priority=?3,enabled=?4,action=?5,oid_prefix=?6,
+         severity_max=?7,pattern=?8,pair_group=?9,updated=?10 WHERE id=?11",
+        params![body_str(&body,"name"), body_str(&body,"kind"),
+            clamp(body_i64(&body,"priority",100), 0, 100000),
+            body.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true) as i64,
+            body_str(&body,"action"), body_str(&body,"oid_prefix"),
+            body.get("severity_max").and_then(|v| v.as_i64()),
+            body_str(&body,"pattern"), body_str(&body,"pair_group"), now(), id]).unwrap_or(0);
+    drop(conn);
+    if n == 0 { return err(StatusCode::NOT_FOUND, "rule not found"); }
+    log_event(&app, "event_rule_updated", &u.username, &format!("rule {id}"), json!({}));
+    ok_json(json!({"ok": true}))
+}
+async fn h_rule_delete(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    let u = match require(&app, &headers, "admin") { Ok(u) => u, Err(e) => return e };
+    // Deleting a rule never erases historical events or alerts.
+    let conn = app.db.lock().unwrap();
+    let n = conn.execute("DELETE FROM event_rules WHERE id=?1", params![id]).unwrap_or(0);
+    drop(conn);
+    if n == 0 { return err(StatusCode::NOT_FOUND, "rule not found"); }
+    log_event(&app, "event_rule_deleted", &u.username, &format!("rule {id}"), json!({}));
+    ok_json(json!({"ok": true}))
+}
+async fn h_event_alerts_list(State(app): State<Shared>, headers: HeaderMap, Query(q): Query<PageQ>) -> Response {
+    if let Err(e) = require(&app, &headers, "read") { return e; }
+    let (limit, offset) = page(&q);
+    let conn = app.db.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT ea.id,ea.rule_id,COALESCE(r.name,''),ea.pair_key,ea.device_id,ea.device_key,ea.instance_key,
+                ea.state,ea.since,ea.ack_until,ea.ack_by,ea.silence_until,ea.event_count,ea.message,ea.last_event_seq
+         FROM event_alerts ea LEFT JOIN event_rules r ON r.id=ea.rule_id
+         ORDER BY CASE ea.state WHEN 'PROBLEM' THEN 0 ELSE 1 END, ea.since DESC LIMIT ?1 OFFSET ?2").unwrap();
+    let t = now();
+    let rows = stmt.query_map(params![limit, offset], |r| {
+        let ack_until = r.get::<_, Option<i64>>(9)?;
+        let silence_until = r.get::<_, Option<i64>>(11)?;
+        Ok(json!({"id":r.get::<_,String>(0)?,"rule_id":r.get::<_,String>(1)?,"rule_name":r.get::<_,String>(2)?,
+            "pair_key":r.get::<_,String>(3)?,"device_id":r.get::<_,Option<String>>(4)?,
+            "device_key":r.get::<_,String>(5)?,"instance_key":r.get::<_,String>(6)?,
+            "state":r.get::<_,String>(7)?,"since":r.get::<_,Option<i64>>(8)?,
+            "ack_until":ack_until,"ack_by":r.get::<_,Option<String>>(10)?,
+            "silence_until":silence_until,"event_count":r.get::<_,i64>(12)?,
+            "message":r.get::<_,Option<String>>(13)?.unwrap_or_default(),
+            "last_event_seq":r.get::<_,Option<i64>>(14)?,
+            "overlays":{"acked":ack_until.map(|x| x>t).unwrap_or(false),
+                        "silenced":silence_until.map(|x| x>t).unwrap_or(false)}}))
+    }).unwrap();
+    ok_json(json!({"items": rows.filter_map(|r| r.ok()).collect::<Vec<_>>()}))
+}
+async fn h_event_alert_ack(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let u = match require(&app, &headers, "ack") { Ok(u) => u, Err(e) => return e };
+    let mins = clamp(body_i64(&body, "minutes", 60), 5, 7 * 24 * 60);
+    // Ack is an overlay; it never implies recovery (state unchanged).
+    let conn = app.db.lock().unwrap();
+    let n = conn.execute("UPDATE event_alerts SET ack_until=?1,ack_by=?2,updated=?3 WHERE id=?4",
+        params![now() + mins * 60, u.username, now(), id]).unwrap_or(0);
+    if n > 0 {
+        let _ = conn.execute(
+            "INSERT INTO alert_lifecycle(alert_id,ts,from_state,to_state,event_seq,actor,note)
+             SELECT id,?1,state,state,last_event_seq,?2,?3 FROM event_alerts WHERE id=?4",
+            params![now(), u.username, format!("ack {mins}m"), id]);
+    }
+    drop(conn);
+    if n == 0 { return err(StatusCode::NOT_FOUND, "event alert not found"); }
+    log_event(&app, "event_alert_ack", &u.username, &format!("ack {id} for {mins}m"), json!({}));
+    ok_json(json!({"ok": true, "ack_until": now() + mins * 60}))
+}
+async fn h_event_alert_silence(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let u = match require(&app, &headers, "ack") { Ok(u) => u, Err(e) => return e };
+    let mins = clamp(body_i64(&body, "minutes", 60), 5, 7 * 24 * 60);
+    let conn = app.db.lock().unwrap();
+    let n = conn.execute("UPDATE event_alerts SET silence_until=?1,updated=?2 WHERE id=?3",
+        params![now() + mins * 60, now(), id]).unwrap_or(0);
+    drop(conn);
+    if n == 0 { return err(StatusCode::NOT_FOUND, "event alert not found"); }
+    log_event(&app, "event_alert_silence", &u.username, &format!("silence {id} for {mins}m"), json!({}));
+    ok_json(json!({"ok": true, "silence_until": now() + mins * 60}))
+}
+async fn h_alert_lifecycle(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(e) = require(&app, &headers, "read") { return e; }
+    let conn = app.db.lock().unwrap();
+    let mut stmt = conn.prepare(
+        "SELECT id,alert_id,ts,from_state,to_state,event_seq,actor,note FROM alert_lifecycle
+         WHERE alert_id=?1 ORDER BY ts ASC, id ASC LIMIT 500").unwrap();
+    let rows = stmt.query_map(params![id], |r| Ok(json!({
+        "id":r.get::<_,i64>(0)?,"alert_id":r.get::<_,String>(1)?,"ts":r.get::<_,i64>(2)?,
+        "from":r.get::<_,String>(3)?,"to":r.get::<_,String>(4)?,"event_seq":r.get::<_,Option<i64>>(5)?,
+        "actor":r.get::<_,String>(6)?,"note":r.get::<_,String>(7)?}))).unwrap();
+    ok_json(json!({"items": rows.filter_map(|r| r.ok()).collect::<Vec<_>>()}))
+}
+
 // settings / status public / import-export / openapi / prom metrics
 async fn h_settings_get(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(e) = require(&app, &headers, "read") { return e; }
@@ -2732,7 +3874,8 @@ async fn h_settings_get(State(app): State<Shared>, headers: HeaderMap) -> Respon
         "retention": {"raw_days":7,"rollup_1m_days":30,"rollup_5m_days":90,"rollup_1h_days":365,"rollup_1d_days":730},
         "version": VERSION, "no_ui": app.no_ui,
         "scope": {"snmpv3": "USM authPriv supported: auth md5/sha1/sha224/sha256/sha384/sha512, priv des/aes128/aes192/aes256 (Reeder/Cisco) + aes192-blumenthal/aes256-blumenthal; nothing device-verified yet",
-                  "deferred_v02": ["docker check","ssh_banner check","yaml import","websocket","multi-stage escalation","advanced SLA","lldp/cdp","agent","traps/syslog","netflow"],
+                  "receivers_v03": "trap+syslog receiver experimental/lab only, default OFF, empty allowlist accepts nothing; not hardware-verified",
+                  "deferred": ["docker check","ssh_banner check","yaml import","websocket","multi-stage escalation","advanced SLA","lldp/cdp","agent","netflow","syslog TLS","vendor trap catalogue"],
                   "scale_claim": "500 devices/5000 checks is a design target, not claimed until 24h soak"},
     }))
 }
@@ -2867,6 +4010,14 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET","/api/api-keys","admin"),("POST","/api/api-keys","admin"),("POST","/api/api-keys/:id/revoke","admin"),
     ("GET","/api/secrets","read"),("POST","/api/secrets","admin"),("DELETE","/api/secrets/:id","admin"),
     ("GET","/api/openapi.json","read"),
+    ("GET","/api/receivers","read"),("PUT","/api/receivers","admin"),
+    ("GET","/api/event-rules","read"),("POST","/api/event-rules","admin"),
+    ("PUT","/api/event-rules/:id","admin"),("DELETE","/api/event-rules/:id","admin"),
+    ("GET","/api/trap-rules","read"),("POST","/api/trap-rules","admin"),
+    ("GET","/api/syslog-rules","read"),("POST","/api/syslog-rules","admin"),
+    ("GET","/api/event-alerts","read"),
+    ("POST","/api/event-alerts/:id/ack","ack"),("POST","/api/event-alerts/:id/silence","ack"),
+    ("GET","/api/event-alerts/:id/lifecycle","read"),
 ];
 async fn h_openapi(State(app): State<Shared>, headers: HeaderMap) -> Response {
     if let Err(e) = require(&app, &headers, "read") { return e; }
@@ -2913,6 +4064,24 @@ async fn h_prom_metrics(State(app): State<Shared>, headers: HeaderMap) -> Respon
         count("SELECT COUNT(*) FROM alerts WHERE state='PROBLEM'"),
         count("SELECT COUNT(*) FROM alerts WHERE state='UNKNOWN'"),
         now() - app.started, now() - *app.sched_heartbeat.lock().unwrap());
+    let event_alerts_problem = count("SELECT COUNT(*) FROM event_alerts WHERE state='PROBLEM'");
+    drop(conn);
+    let body = {
+        let rt = app.receiver.lock().unwrap();
+        let mut b = body;
+        for (name, c) in [("trap", &rt.counters.trap), ("syslog", &rt.counters.syslog)] {
+            for (stage, v) in [("received", &c.received), ("accepted", &c.accepted),
+                ("queued", &c.queued), ("persisted", &c.persisted), ("dropped", &c.dropped),
+                ("rejected", &c.rejected), ("parse_failed", &c.parse_failed),
+                ("auth_failed", &c.auth_failed), ("rate_limited", &c.rate_limited)] {
+                b.push_str(&format!("forgeprobe_receiver_events{{receiver=\"{name}\",stage=\"{stage}\"}} {}\n",
+                    v.load(std::sync::atomic::Ordering::Relaxed)));
+            }
+        }
+        b.push_str(&format!("forgeprobe_event_alerts{{state=\"PROBLEM\"}} {}\n",
+            event_alerts_problem));
+        b
+    };
     Response::builder().header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
         .body(axum::body::Body::from(body)).unwrap()
 }
@@ -2963,7 +4132,16 @@ fn build_router(app: Shared) -> Router {
         .route("/api/api-keys/:id/revoke", post(h_keys_revoke))
         .route("/api/secrets", get(h_secrets_list).post(h_secrets_create))
         .route("/api/secrets/:id", delete(h_secrets_delete))
-        .route("/api/openapi.json", get(h_openapi));
+        .route("/api/openapi.json", get(h_openapi))
+        .route("/api/receivers", get(h_receivers_get).put(h_receivers_put))
+        .route("/api/event-rules", get(h_rules_list).post(h_rules_create))
+        .route("/api/event-rules/:id", put(h_rule_update).delete(h_rule_delete))
+        .route("/api/trap-rules", get(h_rules_list).post(h_rules_create))
+        .route("/api/syslog-rules", get(h_rules_list).post(h_rules_create))
+        .route("/api/event-alerts", get(h_event_alerts_list))
+        .route("/api/event-alerts/:id/ack", post(h_event_alert_ack))
+        .route("/api/event-alerts/:id/silence", post(h_event_alert_silence))
+        .route("/api/event-alerts/:id/lifecycle", get(h_alert_lifecycle));
     if !app.no_ui {
         r = r.route("/", get(|| async { Html(UI_HTML) }))
             .route("/ui", get(|| async { Html(UI_HTML) }));
@@ -3225,10 +4403,26 @@ async fn serve(args: &[String]) {
         rate: Mutex::new(HashMap::new()),
         discovery_cancel: Mutex::new(HashSet::new()),
         setup_token_hash: Mutex::new(setup_hash),
+        receiver: Mutex::new(ReceiverRuntime::new()),
         started: now(),
     });
     tokio::spawn(scheduler(app.clone()));
     tokio::spawn(delivery_worker(app.clone()));
+    {
+        let cfg = receiver_config_load(&app);
+        if cfg.trap_enabled || cfg.syslog_enabled {
+            let app2 = app.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = receiver_start(&app2, cfg.clone()) {
+                    let mut rt = app2.receiver.lock().unwrap();
+                    rt.config = cfg;
+                    rt.degraded = e;
+                }
+            });
+        } else {
+            app.receiver.lock().unwrap().config = cfg;
+        }
+    }
     let addr: SocketAddr = format!("{bind}:{port}").parse().expect("invalid --bind/--port");
     if !addr.ip().is_loopback() {
         eprintln!("WARNING: binding {addr} (non-loopback). Put a TLS reverse proxy in front; see README.");

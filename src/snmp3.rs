@@ -480,6 +480,11 @@ pub fn build_pdu(pdu_tag: u8, req_id: i64, non_rep: i64, max_rep: i64, oids: &[V
 
 /// Parse a PDU at offset; returns (tag, error_status, varbinds).
 pub fn parse_pdu(b: &[u8], offset: usize) -> Result<(u8, i64, Vec<(Vec<u32>, SnmpValue)>), String> {
+    let (tag, _req, err, vbs) = parse_pdu_full(b, offset)?;
+    Ok((tag, err, vbs))
+}
+/// Parse a PDU; returns (tag, request_id, error_status, varbinds).
+pub fn parse_pdu_full(b: &[u8], offset: usize) -> Result<(u8, i64, i64, Vec<(Vec<u32>, SnmpValue)>), String> {
     let (pdu, pcs, _) = ber_read(b, offset).ok_or("snmp malformed pdu")?;
     let mut i = pcs;
     let mut fields = Vec::new();
@@ -502,7 +507,8 @@ pub fn parse_pdu(b: &[u8], offset: usize) -> Result<(u8, i64, Vec<(Vec<u32>, Snm
         out.push((oid, snmp_parse_value(vtag, &b[vvcs..vpos + vt])));
         j += vbt;
     }
-    Ok((pdu, err_status, out))
+    let req_id = if let SnmpValue::Int(e) = fields[0] { e } else { 0 };
+    Ok((pdu, req_id, err_status, out))
 }
 
 fn header_len(tlv: &[u8], content_len: usize) -> usize {
@@ -520,6 +526,8 @@ pub struct ParsedV3 {
     pub varbinds: Vec<(Vec<u32>, SnmpValue)>,
     pub context_engine_id: Vec<u8>,
     pub context_name: String,
+    pub msg_id: i64,
+    pub request_id: i64,
 }
 
 /// Build a v3 message. `auth_key`/`priv_key_bytes` are localized keys
@@ -640,7 +648,7 @@ pub fn parse_message(cfg: &V3Config, b: &[u8]) -> Result<ParsedV3, V3Error> {
     // global data SEQ
     let (_, gcs, gt) = ber_read(b, i).ok_or_else(|| malformed("global"))?;
     let mut j = gcs;
-    let (_msg_id, t) = read_int(b, j).ok_or_else(|| malformed("msgID"))?;
+    let (msg_id, t) = read_int(b, j).ok_or_else(|| malformed("msgID"))?;
     j += t;
     let (_max_size, t) = read_int(b, j).ok_or_else(|| malformed("msgMaxSize"))?;
     j += t;
@@ -741,8 +749,8 @@ pub fn parse_message(cfg: &V3Config, b: &[u8]) -> Result<ParsedV3, V3Error> {
     let mut p = scs2 + t;
     let (ctx_name, t) = read_octet(&scoped_bytes, p).ok_or_else(|| malformed("contextName"))?;
     p += t;
-    let (pdu_tag, error_status, varbinds) =
-        parse_pdu(&scoped_bytes, p).map_err(|e| V3Error::Other(format!("snmpv3 {e}")))?;
+    let (pdu_tag, request_id, error_status, varbinds) =
+        parse_pdu_full(&scoped_bytes, p).map_err(|e| V3Error::Other(format!("snmpv3 {e}")))?;
     // Unauthenticated / unencrypted non-Report response while auth/priv
     // configured must not be trusted as OK data.
     if pdu_tag != 0xa8 {
@@ -766,6 +774,8 @@ pub fn parse_message(cfg: &V3Config, b: &[u8]) -> Result<ParsedV3, V3Error> {
         varbinds,
         context_engine_id: ctx_engine,
         context_name: String::from_utf8_lossy(&ctx_name).to_string(),
+        msg_id,
+        request_id,
     })
 }
 

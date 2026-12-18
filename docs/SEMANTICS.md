@@ -39,3 +39,21 @@
 - Discovery SNMP (v2c or v3) is GET sysDescr/sysUpTime only, never walks.
 - `aes192`/`aes256` = Reeder key extension (Cisco/net-snmp);
   `aes192-blumenthal`/`aes256-blumenthal` = Blumenthal extension.
+
+## Trap/syslog receiver semantics (v0.3, experimental/lab)
+- Event != alert. Events are immutable history; event alerts keyed
+  (pair_group/rule, device, instance) e.g. linkUp ifIndex=2 clears
+  only linkDown ifIndex=2. Ack/silence are overlays, never recovery.
+  Rule edit/delete never erases history or retroactively reclassifies.
+- Stage boundary: received -> allowlist/rate/auth/parse -> accepted
+  -> queued (bounded) -> persisted (batched WAL). INFORM ack means
+  queued, not durably persisted. Drops/rejects always counted by reason.
+- Trap v3: sender authoritative engine, keys localized to sender
+  engineID in packet, authPriv only. INFORM v3: receiver authoritative,
+  discovery Report unknownEngineIDs, dedup (engine,user,request-id,source).
+  Only outbound receiver packets are authenticated INFORM responses
+  (plus discovery Report). No SET/config/SSH ever.
+- Source IP is not cryptographic identity; v2c community and syslog
+  are plaintext. Unknown sources only if explicitly allowed, never
+  auto-create devices, unknown clear never clears a matched alert.
+- received_at (UTC epoch) is canonical; sender timestamp stored raw.

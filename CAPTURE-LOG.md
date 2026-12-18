@@ -83,3 +83,75 @@ walk sha256+aes256.
   as the independent stacks instead.
 - AES192/256 against Cisco hardware specifically: Reeder extension
   verified vs pysnmp's Cisco-OID implementation, not vs hardware.
+
+## 2026-12-18 — Trap + syslog receiver (v0.3, experimental/lab)
+
+### Symptom / goal
+Lab GUI showed no trap events: v0.2 had polling only, no UDP 162
+listener. Owner asked traps/syslog first (GUI fix pack later).
+Plan v2 SHA 434e24e7, 3/3 AGREE. Receiver must interoperate with
+independent senders, not only own-code mocks.
+
+### Capture attempt in this VM (honest limitation)
+```
+$ tcpdump -i lo -n udp port 11620 -c 1 -w /tmp/live.pcap
+tcpdump: lo: You don't have permission to perform this capture on that device
+(socket: Operation not permitted)
+$ python3 -c 'socket.socket(socket.AF_PACKET,socket.SOCK_RAW)'
+PermissionError: [Errno 1] Operation not permitted
+```
+Live capture impossible in VM (tshark 4.2.2 / tcpdump 4.99.4 installed,
+permission denied). Lab-host capture still owed before any
+hardware-verified claim:
+`tcpdump -i any -n 'udp port 162 or udp port 514 or tcp port 514' -w receiver.pcap`
+then Wireshark SNMP Users Table for v3 authPriv decrypt check.
+
+### Evidence 1 — tshark decode fixture pcap
+Fixture `tests/fixtures/trap-syslog-v03.pcap` (synthesized exact sender
+bytes: v2c linkDown, v2c INFORM linkUp, v1 generic linkDown, syslog
+3164 LOCAL0.ERR):
+```
+$ tshark -r tests/fixtures/trap-syslog-v03.pcap \
+    -d udp.port==11620,snmp -d udp.port==15514,syslog
+1 SNMP snmpV2-trap sysUpTime snmpTrapOID ifIndex.2 ifOperStatus.2
+2 SNMP informRequest sysUpTime snmpTrapOID ifIndex.2 ifOperStatus.2
+3 SNMP trap iso.3.6.1.4.1.99999 ifIndex.3 ifOperStatus.3
+4 Syslog LOCAL0.ERR: Dec 18 12:24:43 core-sw link: link down eth0
+```
+
+### Evidence 2 — independent pysnmp v3 trap sender
+`tests/interop_trap_pysnmp.py` (pysnmp 7.1.38 + pysnmpcrypto):
+authPriv SHA1+AES128 linkDown trap accepted, sender-engine
+localization, generic rule PROBLEM ifIndex=4, wrong-password trap
+rejected+counted, password absent from events. VM unconnected UDP
+sendto EPERM shim: forward via connected socket, inject response.
+Gap: pysnmp hlapi INFORM discovery — our Report unknownEngineIDs
+(receiver authoritative engine, echoed msgID/request-id, Counter32)
+is returned but pysnmp still reports UnknownEngineID and never sends
+authPriv INFORM; v3 INFORM ack interop NOT proven. v2c INFORM
+dedup/ack covered in E2E.
+
+### Evidence 3 — E2E sender + flood (scaled)
+`tests/e2e.sh` + `tests/send_trap_syslog.py`: v2c/v1 traps, wrong
+community, malformed, syslog UDP 3164 + TCP octet/LF 5424, instance
+pairing linkUp if2 clears only if2, ack != recovery, lifecycle,
+INFORM duplicate dedup, disable closes socket. Flood scaled:
+1000 syslog UDP at requested 5000/s, health during flood measured
+in E2E output (<0.1s in runs). Full gate 5000 msg/s x 60s HTTP
+p99<200ms RSS plateau NOT run — scaled only, documented hardware
+gate still owed on lab host.
+
+### Root-cause notes during bring-up
+- INFORM authoritative engine: trap sender authoritative, INFORM
+  receiver authoritative (RFC 3414). Added persisted receiver
+  engineID/boots, discovery Report, authPriv-only v3 receiver,
+  context-name check.
+- Response source port: reply from receiver socket primary,
+  connected ephemeral fallback where unconnected sendto restricted.
+  Destination always authenticated source only (no reflector).
+
+### What remains unverified
+- Real switch/firewall trap+syslog, net-snmp snmptrap sender.
+- v3 INFORM ack vs independent sender (pysnmp gap above).
+- Lab packet capture UDP 162/514 + Wireshark v3 decrypt.
+- Full flood gate 5k/s x 60s p99/RSS on documented hardware.

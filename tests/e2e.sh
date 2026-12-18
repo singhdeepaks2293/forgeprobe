@@ -106,6 +106,66 @@ SNMP3_OUT=$(runcheck $C_SNMP3); echo "snmpv3 unreachable: $SNMP3_OUT"
 case "$SNMP3_OUT" in *unsupported*) FAIL=$((FAIL+1)); echo "FAIL - v3 still unsupported";; *'"status":"OK"'*) FAIL=$((FAIL+1)); echo "FAIL - v3 unreachable reported OK";; *) PASS=$((PASS+1)); echo "ok - v3 unreachable not OK/unsupported";; esac
 contains "$(curl -sf "${AUTH[@]}" "$BASE/api/openapi.json")" "snmp_auth_protocol" "openapi v3 fields"
 
+
+# --- trap + syslog receiver v0.3 ---
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/receivers")" '"state":"off"' "receivers default OFF"
+SECID=$(echo "$SEC" | python3 -c 'import sys,json;print(json.load(sys.stdin)["id"])')
+curl -sf "${AUTH[@]}" -X PUT "$BASE/api/devices/$DEVID" -d "{\"name\":\"local\",\"host\":\"127.0.0.1\",\"device_type\":\"server\",\"snmp_version\":\"v2c\",\"snmp_optin\":true,\"secret_id\":\"$SECID\"}" >/dev/null
+curl -sf "${AUTH[@]}" -X POST "$BASE/api/event-rules" -d '{"name":"syslog link down","kind":"syslog","action":"alert","priority":50,"severity_max":3,"pattern":"link.*down","pair_group":"syslog-link"}' >/dev/null
+ok "$?" 0 "syslog rule created (regex compile-on-save)"
+ok "$(curl -s "${AUTH[@]}" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/event-rules" -d '{"name":"bad","kind":"syslog","action":"alert","pattern":"([invalid"}')" 400 "bad regex rejected"
+RECV=$(curl -sf "${AUTH[@]}" -X PUT "$BASE/api/receivers" -d '{"trap_enabled":true,"trap_bind":"127.0.0.1","trap_port":11620,"syslog_enabled":true,"syslog_bind":"127.0.0.1","syslog_udp_port":15514,"syslog_tcp_port":15514,"allowlist":["127.0.0.0/8"],"allow_unknown_sources":false,"rate_per_sec":10000,"queue_capacity":4096,"retention_days":30,"unknown_retention_days":7,"max_events":500000}')
+contains "$RECV" '"state":"running"' "receivers running high ports"
+sleep 1
+python3 tests/send_trap_syslog.py trap-v2c --port 11620 --community topsecretvalue --trap linkDown --if-index 2 >/dev/null
+python3 tests/send_trap_syslog.py trap-v2c --port 11620 --community topsecretvalue --trap linkDown --if-index 1 >/dev/null
+python3 tests/send_trap_syslog.py trap-v2c --port 11620 --community topsecretvalue --trap linkUp --if-index 2 >/dev/null
+python3 tests/send_trap_syslog.py trap-v1 --port 11620 --community topsecretvalue --generic 2 --if-index 3 >/dev/null
+python3 tests/send_trap_syslog.py trap-v2c --port 11620 --community wrongcommunity --trap linkDown --if-index 9 >/dev/null
+python3 tests/send_trap_syslog.py malformed --port 11620 --kind bad-length >/dev/null
+python3 tests/send_trap_syslog.py trap-v2c --inform --port 11620 --community topsecretvalue --trap linkDown --if-index 4 --request-id 777 >/dev/null
+python3 tests/send_trap_syslog.py trap-v2c --inform --port 11620 --community topsecretvalue --trap linkDown --if-index 4 --request-id 777 >/dev/null
+python3 tests/send_trap_syslog.py syslog-udp --port 15514 --format 3164 --severity err -m 'link down eth0' >/dev/null
+python3 tests/send_trap_syslog.py syslog-tcp --port 15514 --framing octet --severity err -m 'link down eth1' >/dev/null
+python3 tests/send_trap_syslog.py syslog-tcp --port 15514 --framing lf --format 5424 --severity err -m 'link down eth2' >/dev/null
+sleep 2
+EVENTS=$(curl -sf "${AUTH[@]}" "$BASE/api/events?kind=trap&limit=50")
+contains "$EVENTS" "linkDown" "trap events stored"
+case "$EVENTS" in *topsecretvalue*|*wrongcommunity*) FAIL=$((FAIL+1)); echo "FAIL - community in events";; *) PASS=$((PASS+1)); echo "ok - community absent from events";; esac
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/events?kind=syslog&limit=50")" "link down" "syslog events stored UDP+TCP"
+EALERTS=$(curl -sf "${AUTH[@]}" "$BASE/api/event-alerts?limit=50")
+echo "event alerts: $EALERTS"
+contains "$(echo "$EALERTS" | python3 -c 'import sys,json; a=json.load(sys.stdin)["items"]; print([x["state"] for x in a if x["instance_key"]=="ifIndex=1"][0])')" "PROBLEM" "linkDown if1 PROBLEM"
+contains "$(echo "$EALERTS" | python3 -c 'import sys,json; a=json.load(sys.stdin)["items"]; print([x["state"] for x in a if x["instance_key"]=="ifIndex=2"][0])')" "OK" "linkUp if2 clears only if2"
+EAID=$(echo "$EALERTS" | python3 -c 'import sys,json; print([x["id"] for x in json.load(sys.stdin)["items"] if x["instance_key"]=="ifIndex=1"][0])')
+contains "$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/event-alerts/$EAID/ack" -d '{"minutes":60}')" '"ok":true' "event alert ack"
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/event-alerts?limit=50" | python3 -c 'import sys,json; a=json.load(sys.stdin)["items"]; x=[x for x in a if x["instance_key"]=="ifIndex=1"][0]; print(x["state"], x["overlays"]["acked"])')" "PROBLEM True" "ack does not imply recovery"
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/event-alerts/$EAID/lifecycle")" "PROBLEM" "alert lifecycle persisted"
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/receivers")" '"auth_failed":1' "wrong community rejected counted"
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/receivers")" '"duplicate":1' "INFORM duplicate deduped (ack again, no second event)"
+contains "$(curl -sf "${AUTH[@]}" "$BASE/metrics")" "forgeprobe_receiver_events" "receiver metrics"
+contains "$(curl -s "$BASE/")" "Receivers (trap/syslog)" "GUI receivers section"
+# flood burst: GUI/API must stay responsive
+python3 tests/send_trap_syslog.py syslog-udp --port 15514 --severity info -m 'flood test' --flood 1000 --rate 5000 >/dev/null &
+FLOODPID=$!
+sleep 0.1
+T0=$(python3 -c 'import time;print(time.time())')
+contains "$(curl -sf -m 5 "$BASE/api/health")" '"status":"ok"' "health during flood"
+T1=$(python3 -c 'import time;print(time.time())')
+echo "health during flood seconds: $(python3 -c "print(round($T1-$T0,3))")"
+wait $FLOODPID
+sleep 2
+contains "$(curl -sf -m 5 "${AUTH[@]}" "$BASE/api/dashboard")" '"devices"' "dashboard after flood"
+# disable closes sockets
+curl -sf "${AUTH[@]}" -X PUT "$BASE/api/receivers" -d '{"trap_enabled":false,"syslog_enabled":false,"allowlist":["127.0.0.0/8"]}' >/dev/null
+sleep 1
+contains "$(curl -sf "${AUTH[@]}" "$BASE/api/receivers")" '"state":"off"' "receivers disabled"
+BEFORE=$(curl -sf "${AUTH[@]}" "$BASE/api/events?kind=trap&limit=1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["items"][0]["seq"])')
+python3 tests/send_trap_syslog.py trap-v2c --port 11620 --community topsecretvalue --trap linkDown --if-index 7 >/dev/null 2>&1
+sleep 1
+AFTER=$(curl -sf "${AUTH[@]}" "$BASE/api/events?kind=trap&limit=1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["items"][0]["seq"])')
+ok "$AFTER" "$BEFORE" "disable closes trap socket (no new event)"
+
 # status page public projection
 SP=$(curl -sf "${AUTH[@]}" -X POST "$BASE/api/entities/status_pages" -d '{"name":"Public","enabled":true}')
 SLUG=$(echo "$SP" | python3 -c 'import sys,json;print(json.load(sys.stdin)["slug"])')
