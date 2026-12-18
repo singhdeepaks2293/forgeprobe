@@ -1,0 +1,14 @@
+[Unit]
+Description=ForgeProbe
+After=network.target
+[Service]
+User=forgeprobe
+ExecStart=/usr/local/bin/forgeprobe serve --bind 127.0.0.1 --port 8420 --data-dir /var/lib/forgeprobe
+Restart=on-failure
+# ICMP unprivileged ping socket: ensure net.ipv4.ping_group_range
+# includes the service gid, or add: AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/forgeprobe
+[Install]
+WantedBy=multi-user.target

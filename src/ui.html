@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ForgeProbe</title>
+<style>
+:root{--bg:#0f1420;--panel:#171e2e;--panel2:#1d2740;--text:#e6ecf7;--muted:#93a3bd;--accent:#3b82f6;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b;--border:#2a3654}
+[data-theme=light]{--bg:#f3f6fb;--panel:#fff;--panel2:#eef2f9;--text:#16213a;--muted:#5b6b87;--border:#d6deee}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);height:100vh;overflow:hidden}
+#app{display:flex;height:100vh}
+nav{width:230px;flex:0 0 230px;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column}
+nav .brand{padding:14px 16px;font-weight:700;font-size:17px;border-bottom:1px solid var(--border)}
+nav .brand small{display:block;color:var(--muted);font-weight:400;font-size:11px}
+#navscroll{overflow-y:auto;flex:1;padding:8px}
+.group>button{width:100%;text-align:left;background:none;border:0;color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.08em;padding:10px 8px 4px;cursor:pointer}
+.group a{display:flex;justify-content:space-between;padding:7px 10px;border-radius:7px;color:var(--text);text-decoration:none;font-size:14px;cursor:pointer}
+.group a:hover{background:var(--panel2)}.group a.active{background:var(--accent);color:#fff}
+.badge{background:var(--bad);color:#fff;border-radius:9px;padding:0 7px;font-size:11px}
+main{flex:1;display:flex;flex-direction:column;min-width:0}
+header{display:flex;gap:10px;align-items:center;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--border);flex-wrap:wrap}
+header h1{font-size:17px;margin:0;flex:1}
+#content{overflow-y:auto;padding:16px;flex:1}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:14px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.kpi{font-size:28px;font-weight:700}.kpi small{display:block;font-size:12px;color:var(--muted);font-weight:400}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+th{color:var(--muted);font-weight:600}
+button,.btn{background:var(--accent);color:#fff;border:0;border-radius:7px;padding:7px 13px;cursor:pointer;font-size:13px}
+button.ghost{background:var(--panel2);color:var(--text);border:1px solid var(--border)}
+button:disabled{opacity:.45;cursor:not-allowed}
+input,select,textarea{background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:7px 9px;font-size:13px;margin:2px 4px 8px 0}
+label{font-size:12px;color:var(--muted);display:block}
+.pill{border-radius:9px;padding:1px 8px;font-size:11px;font-weight:700}
+.OK{background:#14532d;color:#86efac}.PROBLEM{background:#7f1d1d;color:#fca5a5}.UNKNOWN{background:#713f12;color:#fcd34d}
+[data-theme=light] .OK{background:#dcfce7;color:#166534}[data-theme=light] .PROBLEM{background:#fee2e2;color:#991b1b}[data-theme=light] .UNKNOWN{background:#fef3c7;color:#92400e}
+.muted{color:var(--muted);font-size:12px}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+#toast{position:fixed;bottom:18px;right:18px;background:var(--panel2);border:1px solid var(--border);padding:11px 15px;border-radius:9px;display:none;max-width:420px;z-index:9}
+#login{max-width:380px;margin:10vh auto}
+canvas{width:100%;height:150px}
+code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12px}
+pre{background:var(--panel2);padding:10px;border-radius:8px;overflow:auto;font-size:12px}
+@media(max-width:760px){nav{width:64px;flex-basis:64px}nav .brand small,.group a span.lbl{display:none}}
+</style></head><body>
+<div id="login" style="display:none"></div>
+<div id="app" style="display:none">
+<nav><div class="brand">ForgeProbe<small>lightweight · API-first · read-only</small></div>
+<div id="navscroll"></div>
+<div style="padding:10px;border-top:1px solid var(--border)" class="muted" id="who"></div></nav>
+<main><header><h1 id="title">Dashboard</h1>
+<input id="search" placeholder="Search…" style="margin:0">
+<select id="site"><option>All sites</option></select>
+<button class="ghost" id="liveBtn">● Live</button>
+<button class="ghost" id="themeBtn">Light/Dark</button>
+<button class="ghost" id="logoutBtn">Logout</button></header>
+<div id="content"></div></main></div>
+<div id="toast"></div>
+<script>
+let me=null, csrf='', section='dashboard', live=true, alertCount=0;
+const $=s=>document.querySelector(s);
+const NAV=[['Monitoring',[['dashboard','Dashboard'],['devices','Devices'],['interfaces','Interfaces'],['checks','Checks'],['topology','Topology']]],
+['Response',[['alerts','Alerts'],['events','Events / Logs'],['status_pages','Status Pages']]],
+['Configure',[['discovery','Discovery'],['templates','Templates'],['notifications','Notifications'],['maintenance','Maintenance']]],
+['Administration',[['users','Users / Roles'],['apikeys','API Keys'],['apidocs','API Docs'],['settings','Settings']]]];
+function toast(m){const t=$('#toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',4200)}
+async function api(method,path,body){
+  const r=await fetch(path,{method,headers:{'Content-Type':'application/json','X-CSRF':csrf},body:body?JSON.stringify(body):undefined});
+  const txt=await r.text(); let data={}; try{data=JSON.parse(txt)}catch(e){data={raw:txt}}
+  if(!r.ok) throw new Error((data.error&&data.error.message)||txt||r.status);
+  return data;
+}
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const pill=s=>`<span class="pill ${esc(s)}">${esc(s)}</span>`;
+const canWrite=()=>me&&me.permissions.write, canAck=()=>me&&me.permissions.ack, canAdmin=()=>me&&me.permissions.admin;
+function renderNav(){
+  const open=JSON.parse(sessionStorage.getItem('fp_nav')||'{}');
+  $('#navscroll').innerHTML=NAV.map(([g,items])=>{
+    const isOpen=open[g]!==false;
+    return `<div class="group"><button data-group="${g}">${isOpen?'▾':'▸'} ${g}</button>
+    <div style="display:${isOpen?'block':'none'}">${items.map(([id,label])=>
+      `<a data-sec="${id}" class="${section===id?'active':''}"><span class="lbl">${label}</span>${id==='alerts'&&alertCount?`<span class="badge">${alertCount}</span>`:''}</a>`).join('')}</div></div>`;
+  }).join('');
+  document.querySelectorAll('[data-group]').forEach(b=>b.onclick=()=>{
+    const o=JSON.parse(sessionStorage.getItem('fp_nav')||'{}');o[b.dataset.group]=o[b.dataset.group]===false;sessionStorage.setItem('fp_nav',JSON.stringify(o));renderNav();});
+  document.querySelectorAll('[data-sec]').forEach(a=>a.onclick=()=>{section=a.dataset.sec;renderNav();render();});
+  $('#who').textContent=me?`${me.username} · ${me.role}`:'';
+}
+function table(cols,rows){return `<div style="overflow:auto"><table><tr>${cols.map(c=>`<th>${c}</th>`).join('')}</tr>${rows.join('')||`<tr><td colspan="${cols.length}" class="muted">Nothing yet</td></tr>`}</table></div>`}
+function drawChart(id,points,color){
+  const c=document.getElementById(id); if(!c||!points.length)return;
+  const ctx=c.getContext('2d'); c.width=c.clientWidth*2;c.height=300;
+  const max=Math.max(...points.map(p=>p.avg),1), min=Math.min(...points.map(p=>p.avg),0);
+  ctx.strokeStyle=color;ctx.lineWidth=3;ctx.beginPath();
+  points.forEach((p,i)=>{const x=i/(points.length-1||1)*c.width,y=c.height-((p.avg-min)/(max-min||1))*(c.height-30)-15;i?ctx.lineTo(x,y):ctx.moveTo(x,y)});
+  ctx.stroke();
+}
+const VIEWS={
+async dashboard(){
+  const d=await api('GET','/api/dashboard');
+  alertCount=d.problem; renderNav();
+  const alerts=await api('GET','/api/alerts?limit=8');
+  const checks=await api('GET','/api/checks?limit=10');
+  $('#content').innerHTML=`
+  <div class="grid">
+   ${[['Devices',d.devices],['Checks',d.checks],['OK',d.ok],['PROBLEM',d.problem],['UNKNOWN',d.unknown],
+      ['Interfaces up/down',d.interfaces_up+' / '+d.interfaces_down],
+      ['Avg latency 1h',d.avg_latency_ms.toFixed(1)+' ms'],['Uptime 24h',d.uptime_pct_24h.toFixed(2)+'%']]
+      .map(([k,v])=>`<div class="card"><div class="kpi">${v}<small>${k}</small></div></div>`).join('')}
+  </div>
+  <div class="card"><h3>Latency (value metric, 1h)</h3><canvas id="ch1"></canvas></div>
+  <div class="card"><h3>Active alerts</h3>${table(['Check','State','Since','Message'],
+    alerts.items.filter(a=>a.state!=='OK').map(a=>`<tr><td>${esc(a.check_name)}</td><td>${pill(a.state)}</td><td>${a.since?new Date(a.since*1000).toLocaleString():''}</td><td>${esc(a.message)}</td></tr>`))}</div>
+  <div class="card"><h3>Checks</h3>${table(['Name','Kind','Target','Status','Message'],
+    checks.items.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.kind)}</td><td>${esc(c.target)}</td><td>${pill(c.last_status||'UNKNOWN')}</td><td>${esc(c.last_message||'')}</td></tr>`))}</div>`;
+  const m=await api('GET','/api/metrics/query?metric=latency_ms&step=60');
+  drawChart('ch1',m.points,'#3b82f6');
+},
+async devices(){
+  const d=await api('GET','/api/devices?limit=200');
+  $('#content').innerHTML=`<div class="card"><h3>Add device</h3><div class="row">
+    <div><label>Name</label><input id="d_name"></div><div><label>Host / IP</label><input id="d_host"></div>
+    <div><label>Type</label><select id="d_type"><option>unknown</option><option>router</option><option>switch</option><option>server</option></select></div>
+    <div><label>Site</label><input id="d_site"></div>
+    <div><label>SNMP</label><select id="d_snmp"><option value="">none</option><option value="v2c">v2c (opt-in)</option><option value="v3">v3 authPriv</option></select></div>
+    <div><label>Secret ID</label><input id="d_secret" placeholder="secret_…"></div>
+    <div><label>v3 Username</label><input id="d_snmp_user" placeholder="monitor"></div>
+    <div><label>v3 Auth</label><select id="d_snmp_auth"><option value="">none</option><option>md5</option><option selected>sha1</option><option>sha224</option><option>sha256</option><option>sha384</option><option>sha512</option></select></div>
+    <div><label>v3 Priv</label><select id="d_snmp_priv"><option value="">none</option><option>des</option><option selected>aes128</option><option>aes192</option><option>aes256</option><option>aes192-blumenthal</option><option>aes256-blumenthal</option></select></div>
+    <div><label>v3 Context</label><input id="d_snmp_context" placeholder="(empty)"></div>
+    <button id="d_add" ${canWrite()?'':'disabled'}>Add</button></div>
+    <p class="muted">SNMP v2c community is plaintext on the wire — per-device opt-in only. v3 authPriv: first create a secret (API Keys page) with value {"auth_password":"…","priv_password":"…"}, then put its ID here. Passwords are never shown again.</p></div>
+  <div class="card">${table(['Name','Host','Type (confidence)','Site','SNMP',''],
+    d.items.map(x=>`<tr><td>${esc(x.name)}</td><td>${esc(x.host)}</td><td>${esc(x.device_type)} (${x.type_confidence})</td><td>${esc(x.site)}</td>
+    <td>${esc(x.snmp_version||'-')}${x.snmp_optin?' opt-in':''}${x.snmp_version==='v3'?' '+esc(x.snmp_username)+' '+esc(x.snmp_auth_protocol)+'/'+esc(x.snmp_priv_protocol):''}</td>
+    <td><button class="ghost" data-del="${x.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  $('#d_add').onclick=async()=>{try{await api('POST','/api/devices',{name:$('#d_name').value,host:$('#d_host').value,
+    device_type:$('#d_type').value,site:$('#d_site').value,snmp_version:$('#d_snmp').value,
+    snmp_optin:$('#d_snmp').value==='v2c',secret_id:$('#d_secret').value,
+    snmp_username:$('#d_snmp_user').value,snmp_auth_protocol:$('#d_snmp').value==='v3'?$('#d_snmp_auth').value:'',
+    snmp_priv_protocol:$('#d_snmp').value==='v3'?$('#d_snmp_priv').value:'',
+    snmp_context:$('#d_snmp_context').value});toast('Device added');render();}catch(e){toast(e.message)}};
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/devices/'+b.dataset.del);render();});
+},
+async interfaces(){
+  const d=await api('GET','/api/interfaces?limit=500');
+  $('#content').innerHTML=`<div class="card"><p class="muted">Populated by SNMP checks (ifXTable HC counters; admin-down suppresses link alerts).</p>
+  ${table(['Device','Interface','Admin','Oper','Speed','In bps','Out bps','Errors in/out'],
+   d.items.map(i=>`<tr><td>${esc(i.device_name)}</td><td>${esc(i.name)}</td><td>${esc(i.admin_status)}</td><td>${pill(i.oper_status==='up'?'OK':i.oper_status==='down'?'PROBLEM':'UNKNOWN')} ${esc(i.oper_status)}</td>
+   <td>${i.speed_bps? (i.speed_bps/1e6)+' Mb/s':'-'}</td><td>${i.in_bps==null?'—':Math.round(i.in_bps)}</td><td>${i.out_bps==null?'—':Math.round(i.out_bps)}</td>
+   <td>${i.in_errors} / ${i.out_errors}</td></tr>`))}</div>`;
+},
+async checks(){
+  const [d,devs]=await Promise.all([api('GET','/api/checks?limit=200'),api('GET','/api/devices?limit=200')]);
+  $('#content').innerHTML=`<div class="card"><h3>Add check</h3><div class="row">
+   <div><label>Name</label><input id="c_name"></div>
+   <div><label>Kind</label><select id="c_kind"><option>icmp</option><option>tcp</option><option>http</option><option>dns</option><option>tls</option><option>snmp</option><option>push</option>
+   <option value="docker" disabled>docker (v0.2)</option><option value="ssh_banner" disabled>ssh_banner (v0.2)</option></select></div>
+   <div><label>Target</label><input id="c_target" placeholder="host / host:port / https://…"></div>
+   <div><label>Device</label><select id="c_dev"><option value="">(none)</option>${devs.items.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></div>
+   <div><label>Interval s</label><input id="c_int" type="number" value="60" style="width:80px"></div>
+   <div><label>Fail threshold</label><input id="c_fail" type="number" value="3" style="width:70px"></div>
+   <button id="c_add" ${canWrite()?'':'disabled'}>Add</button></div>
+   <p class="muted">HTTP checks are GET/HEAD only. Push checks return a heartbeat token once.</p></div>
+  <div class="card">${table(['Name','Kind','Target','Interval','Status','Last message',''],
+   d.items.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.kind)}</td><td>${esc(c.target)}</td><td>${c.interval_s}s</td>
+   <td>${pill(c.last_status||'UNKNOWN')}</td><td>${esc(c.last_message||'')}</td>
+   <td><button class="ghost" data-run="${c.id}" ${canWrite()?'':'disabled'}>Run now</button>
+   <button class="ghost" data-del="${c.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  $('#c_add').onclick=async()=>{try{const r=await api('POST','/api/checks',{name:$('#c_name').value,kind:$('#c_kind').value,
+    target:$('#c_target').value,device_id:$('#c_dev').value,interval_s:+$('#c_int').value,
+    config:{fail_threshold:+$('#c_fail').value}});toast(r.heartbeat_token?('Heartbeat token (once): '+r.heartbeat_token):'Check added');render();}catch(e){toast(e.message)}};
+  document.querySelectorAll('[data-run]').forEach(b=>b.onclick=async()=>{const r=await api('POST',`/api/checks/${b.dataset.run}/run`,{});toast(r.status+': '+r.message);render();});
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/checks/'+b.dataset.del);render();});
+},
+async topology(){
+  const [edges,devs]=await Promise.all([api('GET','/api/entities/topology_edges'),api('GET','/api/devices?limit=200')]);
+  const name=id=>(devs.items.find(d=>d.id===id)||{}).name||id;
+  const W=900,H=Math.max(220,devs.items.length*46);
+  const pos={};devs.items.forEach((d,i)=>pos[d.id]=[120+(i%3)*320,60+Math.floor(i/3)*110]);
+  const svg=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;background:var(--panel2);border-radius:9px">
+   <defs><marker id="ar" markerWidth="8" markerHeight="8" refX="7" refY="3" orient="auto"><path d="M0,0 L7,3 L0,6" fill="#3b82f6"/></marker></defs>
+   ${edges.items.map(e=>{const a=pos[e.from_device],b=pos[e.to_device];if(!a||!b)return'';
+     return `<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="#3b82f6" stroke-width="2" marker-end="url(#ar)"/>
+     <text x="${(a[0]+b[0])/2}" y="${(a[1]+b[1])/2-6}" fill="currentColor" font-size="12" text-anchor="middle">${esc(e.label||'link')}</text>`}).join('')}
+   ${devs.items.map(d=>`<g><rect x="${pos[d.id][0]-70}" y="${pos[d.id][1]-22}" width="140" height="44" rx="9" fill="var(--panel)" stroke="var(--border)"/>
+     <text x="${pos[d.id][0]}" y="${pos[d.id][1]+4}" fill="currentColor" font-size="13" text-anchor="middle">${esc(d.name)}</text></g>`).join('')}</svg>`;
+  $('#content').innerHTML=`<div class="card"><p class="muted">Manual edges only in v0.1. LLDP/CDP auto-discovery is phase 2. Topology edges ≠ alert dependencies.</p>${svg}</div>
+  <div class="card"><h3>Add edge</h3><div class="row">
+   <select id="t_from">${devs.items.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select> →
+   <select id="t_to">${devs.items.map(d=>`<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select>
+   <input id="t_label" placeholder="label e.g. Gi0/1">
+   <button id="t_add" ${canWrite()?'':'disabled'}>Add edge</button></div>
+   ${table(['From','To','Label',''],edges.items.map(e=>`<tr><td>${esc(name(e.from_device))}</td><td>${esc(name(e.to_device))}</td><td>${esc(e.label||'')}</td>
+   <td><button class="ghost" data-del="${e.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  $('#t_add').onclick=async()=>{await api('POST','/api/entities/topology_edges',{name:$('#t_label').value||'link',
+    from_device:$('#t_from').value,to_device:$('#t_to').value,label:$('#t_label').value});render();};
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/entities/topology_edges/'+b.dataset.del);render();});
+},
+async alerts(){
+  const d=await api('GET','/api/alerts?limit=200');
+  $('#content').innerHTML=`<div class="card"><p class="muted">Base state OK/PROBLEM/UNKNOWN + ack/silence/maintenance overlays. No-data ≠ OK.</p>
+  ${table(['Check','State','Overlays','Since','Message',''],
+   d.items.map(a=>`<tr><td>${esc(a.check_name)}</td><td>${pill(a.state)}</td>
+   <td>${a.overlays.acked?'ACKED ':''}${a.overlays.silenced?'SILENCED':''}${a.suppressed?' SUPPRESSED(parent)':''}</td>
+   <td>${a.since?new Date(a.since*1000).toLocaleString():''}</td><td>${esc(a.message)}</td>
+   <td><button class="ghost" data-ack="${a.id}" ${canAck()?'':'disabled'}>Ack 1h</button>
+   <button class="ghost" data-sil="${a.id}" ${canAck()?'':'disabled'}>Silence 1h</button></td></tr>`))}</div>`;
+  document.querySelectorAll('[data-ack]').forEach(b=>b.onclick=async()=>{await api('POST',`/api/alerts/${b.dataset.ack}/ack`,{minutes:60});toast('Acknowledged');render();});
+  document.querySelectorAll('[data-sil]').forEach(b=>b.onclick=async()=>{await api('POST',`/api/alerts/${b.dataset.sil}/silence`,{minutes:60});toast('Silenced');render();});
+},
+async events(){
+  const d=await api('GET','/api/events?limit=200');
+  $('#content').innerHTML=`<div class="card">${table(['Seq','Time','Kind','Source','Message','Correlation'],
+   d.items.map(e=>`<tr><td>${e.seq}</td><td>${new Date(e.ts*1000).toLocaleString()}</td><td>${esc(e.kind)}</td>
+   <td>${esc(e.source)}</td><td>${esc(e.message)}</td><td><code>${esc(e.correlation_id)}</code></td></tr>`))}</div>`;
+},
+async discovery(){
+  const [jobs,settings]=await Promise.all([api('GET','/api/discovery/jobs'),api('GET','/api/settings')]);
+  $('#content').innerHTML=`<div class="card"><h3>Discovery (default-deny)</h3>
+   <p class="muted">Allowlist: <code>${esc(JSON.stringify(settings.discovery_allowlist))}</code> — Admin sets it in Settings. Dry-run first, then confirm.</p>
+   <div class="row"><div><label>CIDR</label><input id="disc_cidr" placeholder="192.168.1.0/24"></div>
+   <div><label>TCP ports</label><input id="disc_ports" value="22,80,443"></div>
+   <div><label>SNMP secret ID (optional)</label><input id="disc_secret"></div>
+   <div><label>SNMP version</label><select id="disc_snmp_version"><option value="v2c">v2c</option><option value="v3">v3 authPriv</option></select></div>
+   <div><label>v3 Username</label><input id="disc_snmp_user"></div>
+   <div><label>v3 Auth</label><select id="disc_snmp_auth"><option value="">none</option><option>md5</option><option selected>sha1</option><option>sha224</option><option>sha256</option><option>sha384</option><option>sha512</option></select></div>
+   <div><label>v3 Priv</label><select id="disc_snmp_priv"><option value="">none</option><option>des</option><option selected>aes128</option><option>aes192</option><option>aes256</option><option>aes192-blumenthal</option><option>aes256-blumenthal</option></select></div>
+   <div><label>v3 Context</label><input id="disc_snmp_context"></div>
+   <button class="ghost" id="disc_dry" ${canWrite()?'':'disabled'}>Dry-run</button>
+   <button id="disc_run" ${canWrite()?'':'disabled'}>Confirm &amp; run</button></div>
+   <pre id="disc_out"></pre></div>
+  <div class="card"><h3>Jobs</h3>${table(['CIDR','Status','Found',''],
+   jobs.items.map(j=>`<tr><td>${esc(j.cidr||j.name)}</td><td>${esc(j.status)}</td>
+   <td>${(j.found||[]).map(f=>esc(f.host)+' ('+esc((f.open_ports||[]).join(','))+')').join('<br>')}</td>
+   <td><button class="ghost" data-import="${j.id}" ${canWrite()?'':'disabled'}>Import found</button>
+   <button class="ghost" data-cancel="${j.id}" ${canWrite()?'':'disabled'}>Cancel</button></td></tr>`))}</div>`;
+  const payload=()=>({cidr:$('#disc_cidr').value,ports:$('#disc_ports').value.split(',').map(Number),
+    snmp_secret_id:$('#disc_secret').value,snmp_version:$('#disc_snmp_version').value,
+    snmp_username:$('#disc_snmp_user').value,snmp_auth_protocol:$('#disc_snmp_auth').value,
+    snmp_priv_protocol:$('#disc_snmp_priv').value,snmp_context:$('#disc_snmp_context').value});
+  $('#disc_dry').onclick=async()=>{try{$('#disc_out').textContent=JSON.stringify(await api('POST','/api/discovery/dry-run',payload()),null,2)}catch(e){toast(e.message)}};
+  $('#disc_run').onclick=async()=>{try{await api('POST','/api/discovery/jobs',{...payload(),confirm:true});toast('Discovery started');setTimeout(render,1500);}catch(e){toast(e.message)}};
+  document.querySelectorAll('[data-import]').forEach(b=>b.onclick=async()=>{const r=await api('POST',`/api/discovery/jobs/${b.dataset.import}/import`,{});toast('Imported '+r.created_device_ids.length);});
+  document.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{await api('POST',`/api/discovery/jobs/${b.dataset.cancel}/cancel`,{});render();});
+},
+async templates(){
+  const [d,devs]=await Promise.all([api('GET','/api/entities/templates'),api('GET','/api/devices?limit=200')]);
+  $('#content').innerHTML=`<div class="card"><h3>Add template</h3><div class="row">
+   <div><label>Name</label><input id="tpl_name" placeholder="Switch basics"></div>
+   <div><label>Checks JSON</label><textarea id="tpl_checks" rows="3" cols="60">[{"name":"ping","kind":"icmp","target":"{host}","interval_s":60},{"name":"snmp","kind":"snmp","target":"{host}","interval_s":60}]</textarea></div>
+   <button id="tpl_add" ${canWrite()?'':'disabled'}>Add</button></div></div>
+  <div class="card">${table(['Name','Checks','Apply to device',''],
+   d.items.map(t=>`<tr><td>${esc(t.name)}</td><td>${(t.checks||[]).length}</td>
+   <td><select id="apply_${t.id}">${devs.items.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select>
+   <button class="ghost" data-apply="${t.id}" ${canWrite()?'':'disabled'}>Apply</button></td>
+   <td><button class="ghost" data-del="${t.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  $('#tpl_add').onclick=async()=>{try{await api('POST','/api/entities/templates',{name:$('#tpl_name').value,checks:JSON.parse($('#tpl_checks').value)});render();}catch(e){toast(e.message)}};
+  document.querySelectorAll('[data-apply]').forEach(b=>b.onclick=async()=>{
+    const r=await api('POST',`/api/templates/${b.dataset.apply}/apply`,{device_id:document.getElementById('apply_'+b.dataset.apply).value});
+    toast('Created '+r.created_check_ids.length+' checks');});
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/entities/templates/'+b.dataset.del);render();});
+},
+async notifications(){
+  const [d,del]=await Promise.all([api('GET','/api/entities/notifications'),api('GET','/api/deliveries?limit=20')]);
+  $('#content').innerHTML=`<div class="card"><h3>Add channel</h3><div class="row">
+   <div><label>Name</label><input id="n_name"></div>
+   <div><label>Type</label><select id="n_type"><option>webhook</option><option>slack</option><option>teams</option><option>telegram</option><option>discord</option><option>email</option></select></div>
+   <div><label>Webhook URL / SMTP host</label><input id="n_url" size="38"></div>
+   <div><label>Secret ID (optional, holds url/creds)</label><input id="n_secret"></div>
+   <button id="n_add" ${canWrite()?'':'disabled'}>Add</button></div>
+   <p class="muted">Prefer secret ID so webhook tokens are encrypted and never returned. Dedup + retry/backoff + dead-letter built in.</p></div>
+  <div class="card">${table(['Name','Type','URL (masked)',''],
+   d.items.map(c=>`<tr><td>${esc(c.name)}</td><td>${esc(c.channel_type||'webhook')}</td><td>${esc(c.url||'')}</td>
+   <td><button class="ghost" data-test="${c.id}" ${canWrite()?'':'disabled'}>Test</button>
+   <button class="ghost" data-del="${c.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>
+  <div class="card"><h3>Deliveries</h3>${table(['Status','Attempts','Last error','Created'],
+   del.items.map(x=>`<tr><td>${esc(x.status)}</td><td>${x.attempts}</td><td>${esc(x.last_error||'')}</td><td>${new Date(x.created*1000).toLocaleString()}</td></tr>`))}</div>`;
+  $('#n_add').onclick=async()=>{const t=$('#n_type').value;
+    const body={name:$('#n_name').value,channel_type:t,secret_id:$('#n_secret').value,enabled:true};
+    if(t==='email')body.smtp_host=$('#n_url').value; else body.url=$('#n_url').value;
+    await api('POST','/api/entities/notifications',body);render();};
+  document.querySelectorAll('[data-test]').forEach(b=>b.onclick=async()=>{try{await api('POST',`/api/notifications/${b.dataset.test}/test`,{});toast('Test delivered')}catch(e){toast(e.message)}});
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/entities/notifications/'+b.dataset.del);render();});
+},
+async maintenance(){
+  const d=await api('GET','/api/entities/maintenance');
+  $('#content').innerHTML=`<div class="card"><h3>Add maintenance window</h3><div class="row">
+   <div><label>Name</label><input id="m_name"></div>
+   <div><label>Scope</label><select id="m_scope"><option>all</option><option>device</option><option>check</option></select></div>
+   <div><label>Target ID</label><input id="m_target"></div>
+   <div><label>Start (local)</label><input id="m_start" type="datetime-local"></div>
+   <div><label>End (local)</label><input id="m_end" type="datetime-local"></div>
+   <div><label>Timezone</label><input id="m_tz" value="Asia/Calcutta"></div>
+   <button id="m_add" ${canWrite()?'':'disabled'}>Add</button></div></div>
+  <div class="card">${table(['Name','Scope','Start UTC','End UTC','TZ',''],
+   d.items.map(m=>`<tr><td>${esc(m.name)}</td><td>${esc(m.scope)} ${esc(m.target_id||'')}</td>
+   <td>${new Date(m.start_utc*1000).toISOString()}</td><td>${new Date(m.end_utc*1000).toISOString()}</td><td>${esc(m.timezone||'UTC')}</td>
+   <td><button class="ghost" data-del="${m.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  $('#m_add').onclick=async()=>{await api('POST','/api/entities/maintenance',{name:$('#m_name').value,scope:$('#m_scope').value,
+    target_id:$('#m_target').value,start_utc:Math.floor(new Date($('#m_start').value).getTime()/1000),
+    end_utc:Math.floor(new Date($('#m_end').value).getTime()/1000),timezone:$('#m_tz').value});render();};
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/entities/maintenance/'+b.dataset.del);render();});
+},
+async status_pages(){
+  const d=await api('GET','/api/entities/status_pages');
+  $('#content').innerHTML=`<div class="card"><h3>Add status page</h3><div class="row">
+   <div><label>Name</label><input id="s_name"></div><button id="s_add" ${canWrite()?'':'disabled'}>Add</button></div>
+   <p class="muted">Public projection only: service names + states. No IPs, secrets or events. Advanced SLA reporting is v0.2.</p></div>
+  <div class="card">${table(['Name','Public URL',''],
+   d.items.map(p=>`<tr><td>${esc(p.name)}</td><td><code>/api/status/${esc(p.slug)}</code></td>
+   <td><button class="ghost" data-del="${p.id}" ${canWrite()?'':'disabled'}>Delete</button></td></tr>`))}</div>`;
+  $('#s_add').onclick=async()=>{await api('POST','/api/entities/status_pages',{name:$('#s_name').value,enabled:true});render();};
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{await api('DELETE','/api/entities/status_pages/'+b.dataset.del);render();});
+},
+async users(){
+  if(!canAdmin()){$('#content').innerHTML='<div class="card">Admin role required. Your role: '+esc(me.role)+'</div>';return;}
+  const d=await api('GET','/api/users');
+  $('#content').innerHTML=`<div class="card"><h3>Add user</h3><div class="row">
+   <div><label>Username</label><input id="u_name"></div><div><label>Password (≥10)</label><input id="u_pw" type="password"></div>
+   <div><label>Role</label><select id="u_role"><option>viewer</option><option>l1</option><option>operator</option><option>l2</option><option>admin</option><option>l3</option></select></div>
+   <button id="u_add">Add</button></div>
+   <p class="muted">L1 = Viewer+ack · L2 = Operator · L3 = Admin. TOTP/SSO deferred (explicit will-not v0.1).</p></div>
+  <div class="card">${table(['Username','Role','Disabled',''],
+   d.items.map(u=>`<tr><td>${esc(u.username)}</td><td>${esc(u.role)}</td><td>${u.disabled}</td>
+   <td><button class="ghost" data-del="${u.id}">Delete</button></td></tr>`))}</div>`;
+  $('#u_add').onclick=async()=>{try{await api('POST','/api/users',{username:$('#u_name').value,password:$('#u_pw').value,role:$('#u_role').value});render();}catch(e){toast(e.message)}};
+  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{try{await api('DELETE','/api/users/'+b.dataset.del);render();}catch(e){toast(e.message)}});
+},
+async apikeys(){
+  if(!canAdmin()){$('#content').innerHTML='<div class="card">Admin role required.</div>';return;}
+  const [d,secrets]=await Promise.all([api('GET','/api/api-keys'),api('GET','/api/secrets')]);
+  $('#content').innerHTML=`<div class="card"><h3>Create API key</h3><div class="row">
+   <div><label>Name</label><input id="k_name"></div>
+   <div><label>Role</label><select id="k_role"><option>viewer</option><option>operator</option><option>admin</option></select></div>
+   <div><label>Scopes</label><input id="k_scopes" value="read,write,ack"></div>
+   <div><label>Expiry days</label><input id="k_days" type="number" value="90" style="width:70px"></div>
+   <button id="k_add">Create</button></div><pre id="k_out"></pre></div>
+  <div class="card">${table(['Name','Prefix','Role','Scopes','Expires','Revoked',''],
+   d.items.map(k=>`<tr><td>${esc(k.name)}</td><td><code>${esc(k.prefix)}…</code></td><td>${esc(k.role)}</td><td>${esc(k.scopes)}</td>
+   <td>${new Date(k.expires*1000).toLocaleDateString()}</td><td>${k.revoked}</td>
+   <td><button class="ghost" data-revoke="${k.id}">Revoke</button></td></tr>`))}</div>
+  <div class="card"><h3>Secrets (vault-lite, values never shown)</h3><div class="row">
+   <div><label>Name</label><input id="sec_name"></div><div><label>Kind</label><input id="sec_kind" value="snmp"></div>
+   <div><label>Value / JSON</label><input id="sec_value" type="password" placeholder='v2c {"community":"…"} · v3 {"auth_password":"…","priv_password":"…"}'></div>
+   <button id="sec_add">Add secret</button></div>
+   ${table(['ID','Name','Kind','Key v'],secrets.items.map(s=>`<tr><td><code>${esc(s.id)}</code></td><td>${esc(s.name)}</td><td>${esc(s.kind)}</td><td>${s.key_version}</td></tr>`))}</div>`;
+  $('#k_add').onclick=async()=>{const r=await api('POST','/api/api-keys',{name:$('#k_name').value,role:$('#k_role').value,
+    scopes:$('#k_scopes').value.split(','),expiry_days:+$('#k_days').value});
+    $('#k_out').textContent='API key (once): '+r.api_key;};
+  document.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=async()=>{await api('POST',`/api/api-keys/${b.dataset.revoke}/revoke`,{});render();});
+  $('#sec_add').onclick=async()=>{let v=$('#sec_value').value; try{v=JSON.parse(v)}catch(e){}
+    await api('POST','/api/secrets',{name:$('#sec_name').value,kind:$('#sec_kind').value,value:v});toast('Secret stored encrypted');render();};
+},
+async apidocs(){
+  const spec=await api('GET','/api/openapi.json');
+  const rows=Object.entries(spec.paths).flatMap(([p,methods])=>Object.entries(methods).map(([m,v])=>
+    `<tr><td><code>${m.toUpperCase()}</code></td><td><code>${esc(p)}</code></td><td>${esc(v['x-required-permission'])}</td></tr>`));
+  $('#content').innerHTML=`<div class="card"><h3>API-first: everything in this GUI is an API</h3>
+   <p><code>forgeprobe serve</code> = GUI+API · <code>serve --no-ui</code> = API only (GUI 404) ·
+   <code>check --type tcp --target host:port</code> one-shot JSON</p>
+   <p class="muted">Auth: session cookie + X-CSRF, or <code>X-API-Key: nf_…</code>. OpenAPI: <code>GET /api/openapi.json</code> · Prometheus: <code>GET /metrics</code> (authenticated) · SSE: <code>GET /api/events/stream</code></p>
+   <pre>curl -H "X-API-Key: nf_…" http://127.0.0.1:8420/api/devices
+curl -H "X-API-Key: nf_…" -H 'Content-Type: application/json' \\
+  -d '{"name":"core-sw","host":"10.0.0.2"}' http://127.0.0.1:8420/api/devices</pre></div>
+  <div class="card">${table(['Method','Path','Permission'],rows)}</div>`;
+},
+async settings(){
+  const s=await api('GET','/api/settings');
+  $('#content').innerHTML=`<div class="card"><h3>Settings</h3>
+   <label>Discovery allowlist (CIDRs, comma separated) — default-deny without this</label>
+   <input id="set_allow" size="60" value="${esc((s.discovery_allowlist||[]).join(','))}">
+   <button id="set_save" ${canAdmin()?'':'disabled'}>Save (Admin)</button>
+   <p class="muted">Version ${esc(s.version)} · no-ui: ${s.no_ui} · Retention raw ${s.retention.raw_days}d, 1m ${s.retention.rollup_1m_days}d, 5m ${s.retention.rollup_5m_days}d, 1h ${s.retention.rollup_1h_days}d, 1d ${s.retention.rollup_1d_days}d</p></div>
+  <div class="card"><h3>Honest scope</h3>
+   <p>${esc(s.scope.snmpv3||'')}</p><p>Deferred (labelled, not faked): ${esc(s.scope.deferred_v02.join(', '))}</p>
+   <p>${esc(s.scope.scale_claim)}</p>
+   <p class="muted">Read-only monitoring: no SNMP SET, no config push, no SSH commands, no auto-remediation.
+   Export/import: <code>GET /api/export</code> · <code>POST /api/import</code> (Admin, secret IDs only).</p></div>`;
+  $('#set_save').onclick=async()=>{try{await api('PUT','/api/settings',
+    {discovery_allowlist:$('#set_allow').value.split(',').map(x=>x.trim()).filter(Boolean)});toast('Saved');}catch(e){toast(e.message)}};
+},
+};
+async function render(){
+  const titles={dashboard:'Dashboard',devices:'Devices',interfaces:'Interfaces',checks:'Checks',topology:'Topology',
+   alerts:'Alerts',events:'Events / Logs',discovery:'Discovery',templates:'Templates',notifications:'Notifications',
+   maintenance:'Maintenance',status_pages:'Status Pages',users:'Users / Roles',apikeys:'API Keys',apidocs:'API Docs',settings:'Settings'};
+  $('#title').textContent=titles[section]||section;
+  try{await VIEWS[section]()}catch(e){$('#content').innerHTML='<div class="card">Error: '+esc(e.message)+'</div>'}
+}
+async function boot(){
+  try{
+    me=await api('GET','/api/me'); csrf=me.csrf||'';
+    $('#login').style.display='none';$('#app').style.display='flex';
+    renderNav();render();
+    const es=new EventSource('/api/events/stream');
+    es.onmessage=()=>{if(live&&(section==='dashboard'||section==='alerts'||section==='events'))render();};
+  }catch(e){ showLogin(); }
+}
+async function showLogin(){
+  const st=await fetch('/api/setup/status').then(r=>r.json()).catch(()=>({}));
+  $('#app').style.display='none';$('#login').style.display='block';
+  $('#login').innerHTML=`<div class="card"><h2>ForgeProbe</h2>
+   ${st.setup_required?`<p class="muted">First run: create admin with the setup token printed at boot.</p>
+   <label>Setup token</label><input id="l_token" style="width:100%">`:''}
+   <label>Username</label><input id="l_user" style="width:100%">
+   <label>Password</label><input id="l_pw" type="password" style="width:100%">
+   <button id="l_go" style="width:100%">${st.setup_required?'Create admin':'Login'}</button>
+   <p class="muted" id="l_err"></p></div>`;
+  $('#l_go').onclick=async()=>{
+    try{
+      if(st.setup_required) await api('POST','/api/setup',{setup_token:$('#l_token').value,username:$('#l_user').value,password:$('#l_pw').value});
+      const r=await api('POST','/api/login',{username:$('#l_user').value,password:$('#l_pw').value});
+      csrf=r.csrf; boot();
+    }catch(e){$('#l_err').textContent=e.message}
+  };
+}
+$('#logoutBtn').onclick=async()=>{await api('POST','/api/logout',{});location.reload();};
+$('#themeBtn').onclick=()=>{const h=document.documentElement;h.dataset.theme=h.dataset.theme==='dark'?'light':'dark';};
+$('#liveBtn').onclick=e=>{live=!live;e.target.textContent=live?'● Live':'○ Paused';};
+$('#search').oninput=e=>{const q=e.target.value.toLowerCase();
+  document.querySelectorAll('#content tbody tr, #content table tr').forEach(tr=>{
+    tr.style.display=tr.textContent.toLowerCase().includes(q)?'':'none';});};
+boot();
+</script></body></html>

@@ -1,0 +1,11 @@
+/target/
+forgeprobe-data/
+netforge-data/
+data/
+*.db
+*.db-wal
+*.db-shm
+master.key
+.env
+*.pcap
+!tests/fixtures/*.pcap
